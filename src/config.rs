@@ -11,7 +11,7 @@ use smartclock_gps::units::{Degrees, HundredNanoseconds, Nanoseconds};
 use crate::geo::Geodetic;
 use crate::m12::{
     AtmosphericCorrection, CableDelay, MaskAngle, NANOSECONDS_PER_HUNDRED, PulseControl, PulseOffset,
-    TimeMode, Traim, TraimAlarmLimit,
+    Setting, TimeMode, Traim, TraimAlarmLimit,
 };
 
 /// The config file, as written.
@@ -62,6 +62,8 @@ pub(crate) struct Wanted {
 }
 
 impl Settings {
+    /// The settings in the receiver's units, each checked against the
+    /// receiver's range.
     pub(crate) fn wanted(&self) -> Result<Wanted> {
         anyhow::ensure!(
             self.traim_alarm_limit_ns.is_multiple_of(NANOSECONDS_PER_HUNDRED),
@@ -71,14 +73,17 @@ impl Settings {
         let hundreds = u16::try_from(self.traim_alarm_limit_ns / NANOSECONDS_PER_HUNDRED)
             .context("traim_alarm_limit_ns out of range")?;
         Ok(Wanted {
-            pulse_offset: PulseOffset(Nanoseconds(self.pulse_offset_ns)),
-            cable_delay: CableDelay(Nanoseconds(self.cable_delay_ns)),
+            pulse_offset: in_range("pulse_offset_ns", PulseOffset(Nanoseconds(self.pulse_offset_ns)))?,
+            cable_delay: in_range("cable_delay_ns", CableDelay(Nanoseconds(self.cable_delay_ns)))?,
             time_mode: self.time_mode,
-            mask_angle: MaskAngle(Degrees(self.mask_angle_deg)),
+            mask_angle: in_range("mask_angle_deg", MaskAngle(Degrees(self.mask_angle_deg)))?,
             atmospheric_correction: self.atmospheric_correction,
             pulse_control: self.pulse_control,
             traim: self.traim,
-            traim_alarm_limit: TraimAlarmLimit(HundredNanoseconds(hundreds)),
+            traim_alarm_limit: in_range(
+                "traim_alarm_limit_ns",
+                TraimAlarmLimit(HundredNanoseconds(hundreds)),
+            )?,
         })
     }
 
@@ -94,6 +99,12 @@ impl Settings {
             traim_alarm_limit_ns: u32::from(wanted.traim_alarm_limit.0.0) * NANOSECONDS_PER_HUNDRED,
         }
     }
+}
+
+/// `value` if the receiver takes it: if its answer would decode.  Out of
+/// range, the receiver would take it as a query.
+fn in_range<S: Setting>(field: &str, value: S) -> Result<S> {
+    S::decode(&value.encode()).with_context(|| format!("{field} out of the receiver's range"))
 }
 
 /// `$XDG_CONFIG_HOME/bench/cns.toml`, else `~/.config/bench/cns.toml`.
@@ -162,5 +173,20 @@ ellipsoid_height_m = 30.0
         assert!(toml::from_str::<Config>(&EXAMPLE.replace("cable_delay_ns", "cable_delay")).is_err());
         let config: Config = toml::from_str(&EXAMPLE.replace("= 500", "= 550")).expect("parses");
         assert!(config.settings.wanted().is_err());
+    }
+
+    /// Each setting one past the receiver's range.
+    #[test]
+    fn rejects_values_out_of_the_receivers_range() {
+        for (good, bad) in [
+            ("pulse_offset_ns = 999999000", "pulse_offset_ns = 1000000000"),
+            ("cable_delay_ns = 48", "cable_delay_ns = 1000000"),
+            ("mask_angle_deg = 5", "mask_angle_deg = 90"),
+            ("traim_alarm_limit_ns = 500", "traim_alarm_limit_ns = 200"),
+            ("traim_alarm_limit_ns = 500", "traim_alarm_limit_ns = 1000100"),
+        ] {
+            let config: Config = toml::from_str(&EXAMPLE.replace(good, bad)).expect("parses");
+            assert!(config.settings.wanted().is_err(), "{bad}");
+        }
     }
 }
