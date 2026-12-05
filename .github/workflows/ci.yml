@@ -1,0 +1,33 @@
+# `make lint` and `make test`, as AGENTS.md has them run before each
+# commit, and the commit-msg check over every commit pushed.  The
+# toolchain comes from rust-toolchain.toml.
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Toolchain
+        run: rustup toolchain install
+      - name: Lint
+        run: make lint
+      - name: Tests
+        run: make test
+      - name: Commit messages
+        run: |
+          for commit in $(git rev-list HEAD); do
+            git log -1 --format=%B "$commit" > "$RUNNER_TEMP/message"
+            git log -1 --format='%an <%ae>%n%cn <%ce>' "$commit" > "$RUNNER_TEMP/identities"
+            sh .githooks/commit-msg --messages "$RUNNER_TEMP/message"
+            sh .githooks/commit-msg --identities "$RUNNER_TEMP/identities"
+          done

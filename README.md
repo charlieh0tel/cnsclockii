@@ -1,6 +1,6 @@
-# `cns`
+# cnsclockii
 
-The CNS Clock II's GPS receiver, a Synergy SSR-M8F+ (its `@@Cj`)
+`cns`: the CNS Clock II's GPS receiver, a Synergy SSR-M8F+ (its `@@Cj`)
 speaking Motorola M12+ binary at 9600 8N1, on the host it is plugged
 into.  Messages per the M12+ User's Guide rev 6.X
 (`third_party/motorola/m12plus-users-guide.pdf`), `@@Sm` per the CNS
@@ -8,6 +8,8 @@ Clock II manual (2024, p. 76, `third_party/cns/`); framing and units
 from smartclock-gps.
 
 Build with `cargo build --release`; run the binary on that host.
+`make lint` and `make test` before each commit; `make hooks` once per
+clone.
 
 ## Config
 

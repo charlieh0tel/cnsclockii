@@ -1,0 +1,37 @@
+Third-party material
+====================
+
+The documents in this directory are not part of this project, and the
+project's license does not apply to any of them.  Each document is the
+property of its copyright holder.  They are included for reference
+because they are the specification this project is written against.
+
+No license to any of this material is granted or implied by its
+presence here.
+
+Motorola / Synergy Systems
+--------------------------
+
+In `motorola/`.
+
+  m12plus-users-guide.pdf    "M12+ User's Guide", Motorola GPS
+                             Products, revision 6.X, 9 February 2005,
+                             prepared by Synergy Systems, LLC, as
+                             ncedc.org serves it in ftp/outgoing/doug/
+                             m12+userguide.pdf.  The M12+'s binary
+                             messages, which the SSR-M8F+ speaks.
+                             SHA-256 385b402fc64037aee4314ca72697dbe114f9270f4eea293563326f3f225abc41.
+
+CNS Systems
+-----------
+
+In `cns/`.
+
+  cns-clock-ii-manual-2024.pdf
+                             CNS Systems, "CNS Clock II and Tac32Plus:
+                             Installation and Operation", 2024, as
+                             gpstime.com serves it
+                             (wp-content/uploads/2025/03/
+                             CnsClockIIManual.pdf).  @@Sm, save to
+                             nonvolatile memory, p. 76.
+                             SHA-256 789b12046adc2cd88c2174623d88e185dd8c3dc5eafdbebbc7f0dea775442964.
