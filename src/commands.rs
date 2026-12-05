@@ -409,7 +409,7 @@ mod tests {
     use crate::events::Events;
     use crate::m12::{AG, AQ, AS, AW, AY, AZ, GC, GD, GE, GF, SM};
     use crate::m12::{HoldPosition, Setting};
-    use crate::receiver::fake::FakePort;
+    use crate::receiver::fake::{FakePort, Fault};
 
     const SHORT: Duration = Duration::from_millis(200);
     const HELD: Position = Position {
@@ -451,7 +451,18 @@ mod tests {
         values: HashMap<smartclock_gps::oncore::MessageId, Vec<u8>>,
         holding: bool,
     ) -> Receiver<FakePort> {
-        Receiver::new(FakePort::new(values, holding, HELD), Events::none()).with_timeout(SHORT)
+        logging_receiver(values, holding, Events::none(), None)
+    }
+
+    fn logging_receiver(
+        values: HashMap<smartclock_gps::oncore::MessageId, Vec<u8>>,
+        holding: bool,
+        events: Events,
+        fault: Option<(smartclock_gps::oncore::MessageId, Fault)>,
+    ) -> Receiver<FakePort> {
+        let mut port = FakePort::new(values, holding, HELD);
+        port.fault = fault;
+        Receiver::new(port, events).with_timeout(SHORT)
     }
 
     #[test]
@@ -491,6 +502,20 @@ mod tests {
         assert!(set(&mut r, &w, true).expect("runs"));
         assert_eq!(r.port().commands, [AY, GF, SM]);
         assert!(r.port().saved);
+    }
+
+    #[test]
+    fn a_command_without_an_answer_is_logged() {
+        let w = wanted();
+        let mut v = values(&w);
+        v.insert(AY, vec![0, 0, 0, 0]);
+        let dir = std::env::temp_dir().join(format!("cns-commands-{}", std::process::id()));
+        let path = dir.join("events.log");
+        let mut r = logging_receiver(v, true, Events::to_file(path.clone()), Some((AY, Fault::Silent)));
+        assert!(set(&mut r, &w, true).is_err());
+        let text = std::fs::read_to_string(&path).expect("reads");
+        assert!(text.contains("@@Ay") && text.contains("FAILED"), "{text}");
+        std::fs::remove_dir_all(dir).expect("cleans up");
     }
 
     #[test]

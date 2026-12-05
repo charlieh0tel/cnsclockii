@@ -130,30 +130,45 @@ impl<P: Port> Receiver<P> {
         Ok(S::decode(&answer)?)
     }
 
-    /// Sends `value` and returns the receiver's answer, logged with it.
+    /// Sends `value` and returns the receiver's answer.  Logged whatever
+    /// comes of it: a command may change the receiver without an answer.
     pub(crate) fn set<S: Setting>(&mut self, value: &S) -> Result<S, ReceiverError> {
-        let answer = S::decode(&self.transact(S::ID, &value.encode())?)?;
-        self.events
-            .record(&format!("{} {} ({value}); answered {answer}", S::ID, S::MEANING))
-            .map_err(ReceiverError::Events)?;
-        Ok(answer)
+        let answer = self.transact(S::ID, &value.encode()).and_then(|data| Ok(S::decode(&data)?));
+        self.record(&format!("{} {} ({value})", S::ID, S::MEANING), &answer, |answer| {
+            format!("answered {answer}")
+        })?;
+        answer
     }
 
     /// `@@Sm` 1: every setting to nonvolatile memory.  True if saved.
     pub(crate) fn save(&mut self) -> Result<bool, ReceiverError> {
-        let answer = self.transact(SM, &[SAVE_ALL])?;
-        let saved = answer == [SAVED];
-        self.events
-            .record(&format!("{SM} save all; {}", if saved { "saved" } else { "NOT saved" }))
-            .map_err(ReceiverError::Events)?;
-        Ok(saved)
+        let saved = self.transact(SM, &[SAVE_ALL]).map(|answer| answer == [SAVED]);
+        self.record(&format!("{SM} save all"), &saved, |&saved| {
+            if saved { "saved" } else { "NOT saved" }.to_owned()
+        })?;
+        saved
+    }
+
+    /// Logs `command` with what came of it.
+    fn record<T>(
+        &self,
+        command: &str,
+        result: &Result<T, ReceiverError>,
+        describe: impl Fn(&T) -> String,
+    ) -> Result<(), ReceiverError> {
+        let outcome = match result {
+            Ok(value) => describe(value),
+            Err(error) => format!("FAILED: {error}"),
+        };
+        self.events.record(&format!("{command}; {outcome}")).map_err(ReceiverError::Events)
     }
 
     pub(crate) fn status(&mut self) -> Result<PositionStatus, ReceiverError> {
         Ok(PositionStatus::decode(&self.next(HA, self.timeout)?)?)
     }
 
-    /// One second's `@@Ha` and `@@Hn`, which the receiver streams.
+    /// The next `@@Ha` and `@@Hn` the receiver streams; not necessarily
+    /// the same second's, as `@@Hn` carries no time.
     pub(crate) fn status_and_traim(&mut self) -> Result<(PositionStatus, TraimStatus), ReceiverError> {
         let [ha, hn] = self.next_each([HA, HN], self.timeout)?;
         Ok((PositionStatus::decode(&ha)?, TraimStatus::decode(&hn)?))
@@ -181,6 +196,13 @@ pub(crate) mod fake {
     const TRAILER: usize = 3;
     const ID_AT: usize = 2;
 
+    /// How the fake fails one message's commands.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum Fault {
+        /// No answer, though the command was received.
+        Silent,
+    }
+
     #[derive(Debug)]
     pub(crate) struct FakePort {
         pub(crate) values: HashMap<MessageId, Vec<u8>>,
@@ -189,6 +211,7 @@ pub(crate) mod fake {
         pub(crate) held: Position,
         pub(crate) commands: Vec<MessageId>,
         pub(crate) saved: bool,
+        pub(crate) fault: Option<(MessageId, Fault)>,
         pending: Vec<u8>,
     }
 
@@ -201,6 +224,7 @@ pub(crate) mod fake {
                 held,
                 commands: Vec::new(),
                 saved: false,
+                fault: None,
                 pending: Vec::new(),
             }
         }
@@ -252,10 +276,10 @@ pub(crate) mod fake {
             let query = !body.is_empty() && body.iter().all(|&b| b == QUERY_BYTE);
             if !query {
                 self.commands.push(id);
-                if id == SM {
-                    self.saved = body == [SAVE_ALL];
-                } else {
-                    self.apply(id, body);
+                match self.fault {
+                    Some((faulty, Fault::Silent)) if faulty == id => return Ok(()),
+                    _ if id == SM => self.saved = body == [SAVE_ALL],
+                    _ => self.apply(id, body),
                 }
             }
             let answer = if id == SM { vec![u8::from(self.saved)] } else { self.values[&id].clone() };
