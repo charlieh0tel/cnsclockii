@@ -40,8 +40,7 @@ const CJ_LENGTH: usize = 294;
 const CHANNELS: usize = 12;
 
 /// The whole frame's length of each message this tool reads, for the
-/// deframer; the others the receiver streams (`@@Bb`, `@@Wo`, `@@Hr`) are
-/// skipped.
+/// deframer; the others the receiver streams (`@@Wo`, `@@Bb`) are skipped.
 pub(crate) fn frame_length(id: MessageId) -> Option<usize> {
     let data = match id {
         AW | AG | AQ | GC | GD | GE | SM => 1,
@@ -763,7 +762,7 @@ pub(crate) mod tests {
     use smartclock_gps::oncore::encode;
 
     use super::{
-        AG, AQ, AS, AW, AY, AZ, Antenna, AtmosphericCorrection, CHANNEL_USED_FOR_TIME, CableDelay,
+        AG, AQ, AS, AW, AY, AZ, Antenna, AtmosphericCorrection, CHANNEL_USED_FOR_TIME, CHANNELS, CableDelay,
         Centimeters, GC, GD, GE, GF, HA_LENGTH, HN_LENGTH, HoldPosition, HundredNanoseconds, MAX_FRAME,
         MaskAngle, MessageId, MilliArcSeconds, Nanoseconds, OVERHEAD, Position, PositionControl,
         PositionStatus, PulseControl, PulseOffset, ReceiverStatus, Setting, TimeMode, Traim, TraimAlarmLimit,
@@ -838,20 +837,62 @@ pub(crate) mod tests {
         assert_eq!(format!("{position:?} {position}"), "Position(withheld) (position withheld)");
     }
 
+    /// `@@Ha` receiver status words: position hold with position lock; 3-D
+    /// fix after a cold start; 3-D fix in auto-survey.
+    pub(crate) const HELD_STATUS: u16 = 0x8020;
+    pub(crate) const NAVIGATING_STATUS: u16 = 0xE080;
+    pub(crate) const SURVEYING_STATUS: u16 = 0xE010;
+    /// `@@Ha`'s date and time in [`ha_data`].
+    const YEAR: u16 = 2026;
+    const MONTH: u8 = 12;
+    const DAY: u8 = 5;
+    const HOUR: u8 = 3;
+    const MINUTE: u8 = 15;
+    const SECOND: u8 = 20;
+    const DOP_TENTHS: u16 = 12;
+    const VISIBLE: u8 = 11;
+    const TRACKED: u8 = 10;
+    const CHANNEL_MODE: u8 = 8;
+    const SIGNAL: u8 = 40;
+    /// Channels 1 to this one are used for time.
+    const USED_FOR_TIME: u8 = 9;
+    const CLOCK_BIAS_NS: i16 = -12;
+    const OSCILLATOR_OFFSET_HZ: u32 = 12_345;
+    const OSCILLATOR_HALF_DEGREES: i16 = 83;
+    /// GPS less UTC in [`ha_data`]'s UTC parameters.
+    pub(crate) const GPS_LESS_UTC_S: i8 = 18;
+    /// UTC mode, offset decoded, [`GPS_LESS_UTC_S`].
+    pub(crate) const UTC_PARAMETERS: u8 = 0b1101_0010;
+    const ID_TAG: [u8; 6] = *b"      ";
+    /// `@@Hn`'s accuracy estimate in [`hn_data`].
+    const ACCURACY_NS: u16 = 4;
+
     pub(crate) fn ha_data(status: u16, position: Position) -> Vec<u8> {
         let mut w = Writer::default();
-        w.u8(12).u8(5).u16(2026).u8(3).u8(15).u8(20).u32(0);
+        w.u8(MONTH).u8(DAY).u16(YEAR).u8(HOUR).u8(MINUTE).u8(SECOND).u32(0);
         for _ in 0..2 {
             position.write(&mut w);
             w.i32(0);
         }
-        w.u16(0).u16(0).u16(0).u16(12).u8(11).u8(10);
-        for svid in 1..=12_u8 {
-            w.u8(svid).u8(8).u8(40).u8(0).u16(if svid <= 9 { CHANNEL_USED_FOR_TIME } else { 0 });
+        w.u16(0).u16(0).u16(0).u16(DOP_TENTHS).u8(VISIBLE).u8(TRACKED);
+        for svid in 1..=u8::try_from(CHANNELS).expect("12 channels") {
+            let status = if svid <= USED_FOR_TIME { CHANNEL_USED_FOR_TIME } else { 0 };
+            w.u8(svid).u8(CHANNEL_MODE).u8(SIGNAL).u8(0).u16(status);
         }
-        w.u16(status).u16(0).u16(0xFFF4).u32(12_345).u16(83).u8(0b1101_0010).u8(0).u8(0).u8(0);
-        for _ in 0..6 {
-            w.u8(b' ');
+        w.u16(status).u16(0).u16(CLOCK_BIAS_NS.cast_unsigned()).u32(OSCILLATOR_OFFSET_HZ);
+        w.u16(OSCILLATOR_HALF_DEGREES.cast_unsigned()).u8(UTC_PARAMETERS).u8(0).u8(0).u8(0);
+        for byte in ID_TAG {
+            w.u8(byte);
+        }
+        w.into_bytes()
+    }
+
+    /// `@@Hn`: pulse on, synced to UTC, Time RAIM within its limit.
+    pub(crate) fn hn_data() -> Vec<u8> {
+        let mut w = Writer::default();
+        w.u8(1).u8(0).u8(0).u8(0).u32(0).u16(ACCURACY_NS).u8(0);
+        for _ in 0..CHANNELS {
+            w.u8(0).u32(0);
         }
         w.into_bytes()
     }
@@ -860,19 +901,19 @@ pub(crate) mod tests {
     fn decodes_position_status() {
         let position =
             Position { latitude: MilliArcSeconds(5), longitude: MilliArcSeconds(-6), height: Centimeters(7) };
-        let data = ha_data(0x8020, position);
+        let data = ha_data(HELD_STATUS, position);
         assert_eq!(data.len() + OVERHEAD, HA_LENGTH);
         let status = PositionStatus::decode(&data).expect("decodes");
-        assert_eq!(status.time.year, 2026);
+        assert_eq!(status.time.year, YEAR);
         assert_eq!(status.unfiltered, position);
         assert!(status.status.holding());
         assert_eq!(status.status.antenna(), Antenna::Ok);
-        assert_eq!(status.used_for_time(), 9);
-        assert_eq!(status.clock_bias, Nanoseconds(-12));
+        assert_eq!(status.used_for_time(), usize::from(USED_FOR_TIME));
+        assert_eq!(status.clock_bias, Nanoseconds(CLOCK_BIAS_NS));
         assert!(status.utc.utc());
-        assert_eq!(status.utc.offset(), Some(18));
-        assert!(!ReceiverStatus(0xE080).holding());
-        assert!(ReceiverStatus(0xE080).cold_start());
+        assert_eq!(status.utc.offset(), Some(GPS_LESS_UTC_S));
+        assert!(!ReceiverStatus(NAVIGATING_STATUS).holding());
+        assert!(ReceiverStatus(NAVIGATING_STATUS).cold_start());
     }
 
     #[test]

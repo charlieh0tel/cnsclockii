@@ -11,13 +11,13 @@ use crate::config::{Settings, SettingsTable, Wanted};
 use crate::geo::offset_m;
 use crate::m12::{
     AtmosphericCorrection, CableDelay, HoldPosition, MAX_FRAME, MaskAngle, Position, PositionControl,
-    PositionStatus, PulseControl, PulseOffset, Setting, TimeMode, Traim, TraimAlarmLimit, TraimSolution,
-    TraimStatus,
+    PositionStatus, PulseControl, PulseOffset, ReceiverStatus, Setting, TimeMode, Traim, TraimAlarmLimit,
+    TraimSolution, TraimStatus,
 };
 use crate::receiver::{Port, Receiver};
 
-/// How long position hold may take to show in `@@Ha` after `@@Gd` 1.
-const HOLD_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a mode set with `@@Gd` may take to show in `@@Ha`.
+const MODE_TIMEOUT: Duration = Duration::from_secs(30);
 /// An auto-survey's 10,000 fixes take slightly over 2.5 h (p. 13); this
 /// allows for lost fixes.
 const SURVEY_TIMEOUT: Duration = Duration::from_secs(4 * 3600);
@@ -25,6 +25,7 @@ const SURVEY_REPORT_EVERY: Duration = Duration::from_secs(60);
 const HALF_DEGREES_PER_DEGREE: f64 = 2.0;
 const MILLISECONDS_PER_SECOND: f64 = 1000.0;
 const DOP_PER_TENTH: f64 = 0.1;
+const SECONDS_PER_MINUTE: u64 = 60;
 
 /// What to do with a setting that differs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -169,6 +170,8 @@ pub(crate) fn position_show<P: Port>(receiver: &mut Receiver<P>, configured: Opt
 }
 
 /// `position set`: hold off, `@@As`, hold on, wait for the hold, save.
+/// `@@Gd`'s answers are not trusted: after a power cycle the CNS's
+/// receiver reads 0 while it holds.  The hold is read from `@@Ha`.
 pub(crate) fn position_set<P: Port>(
     receiver: &mut Receiver<P>,
     position: Position,
@@ -182,27 +185,35 @@ pub(crate) fn position_set<P: Port>(
         println!("--yes sends them");
         return Ok(true);
     }
-    let off = receiver.set(&PositionControl::Navigate3d)?;
-    ensure!(off == PositionControl::Navigate3d, "@@Gd 0 answered {off}");
+    receiver.set(&PositionControl::Navigate3d)?;
     let answer = receiver.set(&HoldPosition(position))?;
     ensure!(answer == HoldPosition(position), "@@As answered a different position");
-    let on = receiver.set(&PositionControl::Hold)?;
-    ensure!(on == PositionControl::Hold, "@@Gd 1 answered {on}");
-    let status = await_hold(receiver, HOLD_TIMEOUT)?;
+    receiver.set(&PositionControl::Hold)?;
+    let status = await_status(receiver, settled_hold, "position hold")?;
     print_hold(&status);
     print_offset("held position from @@As", status.unfiltered, position);
     save(receiver)
 }
 
-fn await_hold<P: Port>(receiver: &mut Receiver<P>, within: Duration) -> Result<PositionStatus> {
-    let deadline = Instant::now() + within;
+/// In position hold, the auto-survey, if any, over.
+fn settled_hold(status: ReceiverStatus) -> bool {
+    status.holding() && !status.surveying()
+}
+
+/// The first `@@Ha` whose status is `wanted`, within [`MODE_TIMEOUT`].
+fn await_status<P: Port>(
+    receiver: &mut Receiver<P>,
+    wanted: impl Fn(ReceiverStatus) -> bool,
+    what: &str,
+) -> Result<PositionStatus> {
+    let deadline = Instant::now() + MODE_TIMEOUT;
     loop {
         let status = receiver.status()?;
-        if status.status.holding() && !status.status.surveying() {
+        if wanted(status.status) {
             return Ok(status);
         }
         if Instant::now() >= deadline {
-            bail!("no hold within {within:?}: {}", status.status.mode());
+            bail!("no {what} within {MODE_TIMEOUT:?}: {}", status.status.mode());
         }
     }
 }
@@ -217,8 +228,9 @@ pub(crate) fn survey<P: Port>(receiver: &mut Receiver<P>, send: bool, wait: bool
         println!("--yes sends it");
         return Ok(true);
     }
-    let answer = receiver.set(&PositionControl::Survey)?;
-    ensure!(answer == PositionControl::Survey, "@@Gd 3 answered {answer}");
+    // `@@Gd`'s answer is not trusted; see `position_set`.
+    receiver.set(&PositionControl::Survey)?;
+    await_status(receiver, ReceiverStatus::surveying, "auto-survey")?;
     if !wait {
         println!("surveying; `status` follows it, `save --yes` once it holds");
         return Ok(true);
@@ -227,7 +239,7 @@ pub(crate) fn survey<P: Port>(receiver: &mut Receiver<P>, send: bool, wait: bool
     let mut reported = start;
     loop {
         let status = receiver.status()?;
-        if status.status.holding() && !status.status.surveying() {
+        if settled_hold(status.status) {
             print_hold(&status);
             return save(receiver);
         }
@@ -237,10 +249,10 @@ pub(crate) fn survey<P: Port>(receiver: &mut Receiver<P>, send: bool, wait: bool
         if reported.elapsed() >= SURVEY_REPORT_EVERY {
             reported = Instant::now();
             println!(
-                "{} min: {}, surveying {}",
-                start.elapsed().as_secs() / 60,
+                "{} min: {}{}",
+                start.elapsed().as_secs() / SECONDS_PER_MINUTE,
                 status.status.mode(),
-                status.status.surveying()
+                if status.status.surveying() { ", auto-survey" } else { ", NOT auto-survey" }
             );
         }
     }
@@ -392,7 +404,7 @@ mod tests {
 
     use super::{
         Duration, Position, Receiver, Settings, SettingsTable, Wanted, check, dump, position_set, set,
-        status, watch,
+        status, survey, watch,
     };
     use crate::events::Events;
     use crate::m12::{AG, AQ, AS, AW, AY, AZ, GC, GD, GE, GF, SM};
@@ -491,6 +503,14 @@ mod tests {
         assert_eq!(r.port().commands, [GD, AS, GD, SM]);
         assert_eq!(r.port().held, target);
         assert!(r.port().holding);
+    }
+
+    #[test]
+    fn survey_starts_and_shows_in_the_status() {
+        let mut r = receiver(values(&wanted()), true);
+        assert!(survey(&mut r, true, false).expect("runs"));
+        assert_eq!(r.port().commands, [GD]);
+        assert!(r.port().surveying);
     }
 
     #[test]

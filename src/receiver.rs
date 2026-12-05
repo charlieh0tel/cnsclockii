@@ -167,19 +167,25 @@ impl<P: Port> Receiver<P> {
 #[cfg(test)]
 pub(crate) mod fake {
     //! A scripted receiver: answers queries from its settings, applies
-    //! commands, saves, and streams `@@Ha` and `@@Hn`.
+    //! commands, saves, and streams `@@Ha` and `@@Hn`.  Its `@@Gd` reads 0
+    //! until set, whatever its mode, as the CNS's does after a power cycle.
 
     use std::collections::HashMap;
 
     use super::{CJ, HA, HN, MAX_FRAME, MessageId, Port, SAVE_ALL, SM, encode, io};
-    use crate::m12::{AS, GD, HoldPosition, Position, QUERY_BYTE, Setting, tests::ha_data};
+    use crate::m12::tests::{HELD_STATUS, NAVIGATING_STATUS, SURVEYING_STATUS, ha_data, hn_data};
+    use crate::m12::{AS, GD, HoldPosition, Position, PositionControl, QUERY_BYTE, Setting};
 
-    const HELD: u16 = 0x8020;
-    const NAVIGATING: u16 = 0xE080;
+    /// `@@` and the ID before a frame's data; checksum, CR and LF after.
+    const HEADER: usize = 4;
+    const TRAILER: usize = 3;
+    const ID_AT: usize = 2;
 
+    #[derive(Debug)]
     pub(crate) struct FakePort {
         pub(crate) values: HashMap<MessageId, Vec<u8>>,
         pub(crate) holding: bool,
+        pub(crate) surveying: bool,
         pub(crate) held: Position,
         pub(crate) commands: Vec<MessageId>,
         pub(crate) saved: bool,
@@ -188,7 +194,15 @@ pub(crate) mod fake {
 
     impl FakePort {
         pub(crate) fn new(values: HashMap<MessageId, Vec<u8>>, holding: bool, held: Position) -> Self {
-            Self { values, holding, held, commands: Vec::new(), saved: false, pending: Vec::new() }
+            Self {
+                values,
+                holding,
+                surveying: false,
+                held,
+                commands: Vec::new(),
+                saved: false,
+                pending: Vec::new(),
+            }
         }
 
         fn push(&mut self, id: MessageId, data: &[u8]) {
@@ -196,17 +210,31 @@ pub(crate) mod fake {
             let length = encode(id, data, &mut out).expect("fits");
             self.pending.extend_from_slice(&out[..length]);
         }
+
+        fn apply(&mut self, id: MessageId, body: &[u8]) {
+            if id == GD {
+                let mode = PositionControl::decode(body).expect("good @@Gd");
+                self.holding = mode == PositionControl::Hold;
+                self.surveying = mode == PositionControl::Survey;
+            }
+            if id == AS {
+                self.held = HoldPosition::decode(body).expect("good @@As").0;
+            }
+            self.values.insert(id, body.to_vec());
+        }
     }
 
     impl Port for FakePort {
         fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
             if self.pending.is_empty() {
-                let status = if self.holding { HELD } else { NAVIGATING };
+                let status = match (self.holding, self.surveying) {
+                    (true, _) => HELD_STATUS,
+                    (false, true) => SURVEYING_STATUS,
+                    (false, false) => NAVIGATING_STATUS,
+                };
                 let held = self.held;
                 self.push(HA, &ha_data(status, held));
-                let mut hn = vec![1, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0];
-                hn.extend([0; 60]);
-                self.push(HN, &hn);
+                self.push(HN, &hn_data());
             }
             let count = buffer.len().min(self.pending.len());
             buffer[..count].copy_from_slice(&self.pending[..count]);
@@ -215,29 +243,23 @@ pub(crate) mod fake {
         }
 
         fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
-            let id = MessageId::new([data[2], data[3]]);
-            let body = &data[4..data.len() - 3];
-            let query = !body.is_empty() && body.iter().all(|&b| b == QUERY_BYTE);
-            if id == SM {
-                self.saved = body == [SAVE_ALL];
-                self.commands.push(id);
-                self.push(id, &[u8::from(self.saved)]);
-            } else if id == CJ {
-                self.push(id, &[b'X'; MAX_FRAME - 7]);
-            } else {
-                if !query {
-                    self.commands.push(id);
-                    if id == GD {
-                        self.holding = body == [1];
-                    }
-                    if id == AS {
-                        self.held = HoldPosition::decode(body).expect("good @@As").0;
-                    }
-                    self.values.insert(id, body.to_vec());
-                }
-                let answer = self.values[&id].clone();
-                self.push(id, &answer);
+            let id = MessageId::new([data[ID_AT], data[ID_AT + 1]]);
+            let body = &data[HEADER..data.len() - TRAILER];
+            if id == CJ {
+                self.push(id, &[b'X'; MAX_FRAME - HEADER - TRAILER]);
+                return Ok(());
             }
+            let query = !body.is_empty() && body.iter().all(|&b| b == QUERY_BYTE);
+            if !query {
+                self.commands.push(id);
+                if id == SM {
+                    self.saved = body == [SAVE_ALL];
+                } else {
+                    self.apply(id, body);
+                }
+            }
+            let answer = if id == SM { vec![u8::from(self.saved)] } else { self.values[&id].clone() };
+            self.push(id, &answer);
             Ok(())
         }
 

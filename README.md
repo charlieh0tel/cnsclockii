@@ -50,7 +50,7 @@ settings run without a config.
 | `save [--yes]` | `@@Sm` 1 |
 | `position show` | distances between `@@As`, the held position and `[position]` |
 | `position set (--latitude D --longitude D --height M \| --from-config) [--yes]` | `@@Gd` 0, `@@As`, `@@Gd` 1, waits for the hold, saves |
-| `survey [--yes] [--wait]` | `@@Gd` 3, auto-survey (10,000 fixes, about 2.8 h) ending in hold; `--wait` follows it and saves |
+| `survey [--yes] [--wait]` | `@@Gd` 3, waits for `@@Ha` to show the auto-survey (10,000 fixes, about 2.8 h) ending in hold; `--wait` follows it and saves |
 | `status` | fix, satellites, antenna, Time RAIM, clock and time from one `@@Ha` and `@@Hn` |
 | `watch [--count N]` | a line a second; flags the hold lost or regained, a Time RAIM alarm, an antenna fault |
 | `id` | `@@Cj` |
@@ -64,8 +64,10 @@ ellipsoid (`@@As` type 0).
 
 ## The receiver
 
-- `@@Gd` reads 0 even while it holds: the hold is read from `@@Ha`'s
-  receiver status (mode 100 and position lock).
+- After a power cycle `@@Gd` reads 0 while it holds; once set, it reads
+  as set.  The hold and the auto-survey are read from `@@Ha`'s receiver
+  status (mode 100 and position lock; the auto-survey bit), never from
+  `@@Gd`.
 - Its settings survive a power cycle; position hold does only once
   saved with `@@Sm` 1.
 - It holds about 0.25 m from its `@@As`.
