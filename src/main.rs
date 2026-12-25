@@ -12,6 +12,7 @@ mod events;
 mod geo;
 mod m12;
 mod receiver;
+mod revision;
 mod wire;
 
 use std::path::PathBuf;
@@ -50,7 +51,7 @@ enum Command {
     Check,
     /// Show the settings that differ from the config; with --yes, set and save them.
     Set(Send),
-    /// The receiver's settings as the config's `[settings]` table.
+    /// The receiver's settings as the config's; `@@Az` split as the config splits it.
     Dump,
     /// Save every setting to the receiver's nonvolatile memory (`@@Sm`).
     Save(Send),
@@ -125,7 +126,7 @@ fn main() -> ExitCode {
     }
 }
 
-/// The config, required for `check`, `set` and `position set --from-config`;
+/// The config, required for `check`, `set`, `dump` and `position set --from-config`;
 /// otherwise read if there.
 fn load_config(cli: &Cli, required: bool) -> Result<Option<Config>> {
     let path = match &cli.config {
@@ -140,6 +141,7 @@ fn run(cli: Cli) -> Result<bool> {
         &cli.command,
         Command::Check
             | Command::Set(_)
+            | Command::Dump
             | Command::Position(PositionCommand::Set {
                 source: PositionSource { from_config: true, .. },
                 ..
@@ -158,13 +160,14 @@ fn run(cli: Cli) -> Result<bool> {
         .with_context(|| format!("opening {}", device.display()))?;
     let mut receiver = Receiver::new(port, events);
     let configured = commands::configured_position(config.as_ref())?;
-    let wanted =
-        || -> Result<config::Wanted> { config.as_ref().context("this needs the config")?.settings.wanted() };
+    let needed = || config.as_ref().context("this needs the config");
+    let wanted = || -> Result<config::Wanted> { needed()?.wanted() };
     match cli.command {
         Command::Check => commands::check(&mut receiver, &wanted()?, configured),
         Command::Set(send) => commands::set(&mut receiver, &wanted()?, send.yes),
         Command::Dump => {
-            print!("{}", commands::dump(&mut receiver)?);
+            let config = needed()?;
+            print!("{}", commands::dump(&mut receiver, config.internal_delay()?, &config.settings)?);
             Ok(true)
         }
         Command::Save(send) => {

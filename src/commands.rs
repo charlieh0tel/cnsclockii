@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail, ensure};
 use smartclock_gps::oncore::encode;
 
-use crate::config::{Settings, SettingsTable, Wanted};
+use crate::config::{CableDelays, InternalDelay, Settings, SettingsTable, Wanted};
 use crate::geo::offset_m;
 use crate::m12::{
     AtmosphericCorrection, CableDelay, HoldPosition, MAX_FRAME, MaskAngle, Position, PositionControl,
@@ -71,8 +71,10 @@ fn one<S: Setting, P: Port>(receiver: &mut Receiver<P>, wanted: S, apply: Apply)
 
 /// Every setting checked against `wanted`; the count left differing.
 pub(crate) fn settings<P: Port>(receiver: &mut Receiver<P>, wanted: &Wanted, apply: Apply) -> Result<usize> {
-    Ok(one(receiver, wanted.pulse_offset, apply)?
-        + one(receiver, wanted.cable_delay, apply)?
+    let before =
+        one(receiver, wanted.pulse_offset, apply)? + one(receiver, wanted.cable_delays.total(), apply)?;
+    println!("  {}", wanted.cable_delays);
+    Ok(before
         + one(receiver, wanted.time_mode, apply)?
         + one(receiver, wanted.mask_angle, apply)?
         + one(receiver, wanted.atmospheric_correction, apply)?
@@ -139,11 +141,16 @@ pub(crate) fn save<P: Port>(receiver: &mut Receiver<P>) -> Result<bool> {
     Ok(saved)
 }
 
-/// `dump`: the receiver's settings as the config's `[settings]` table.
-pub(crate) fn dump<P: Port>(receiver: &mut Receiver<P>) -> Result<String> {
+/// `dump`: the receiver's settings as the config's, `@@Az` split as
+/// `like` splits it.
+pub(crate) fn dump<P: Port>(
+    receiver: &mut Receiver<P>,
+    internal: InternalDelay,
+    like: &Settings,
+) -> Result<String> {
     let wanted = Wanted {
         pulse_offset: receiver.query::<PulseOffset>()?,
-        cable_delay: receiver.query::<CableDelay>()?,
+        cable_delays: CableDelays::split(receiver.query::<CableDelay>()?, internal, like)?,
         time_mode: receiver.query::<TimeMode>()?,
         mask_angle: receiver.query::<MaskAngle>()?,
         atmospheric_correction: receiver.query::<AtmosphericCorrection>()?,
@@ -151,7 +158,11 @@ pub(crate) fn dump<P: Port>(receiver: &mut Receiver<P>) -> Result<String> {
         traim: receiver.query::<Traim>()?,
         traim_alarm_limit: receiver.query::<TraimAlarmLimit>()?,
     };
-    Ok(toml::to_string(&SettingsTable { settings: Settings::from_wanted(&wanted) })?)
+    Ok(toml::to_string(&SettingsTable {
+        serial: internal.serial,
+        internal_delay_ns: internal.configured_ns(),
+        settings: Settings::from_wanted(&wanted),
+    })?)
 }
 
 /// `position show`: the mode, and distances between `@@As`, the held
@@ -391,8 +402,8 @@ mod tests {
     use smartclock_gps::units::{Centimeters, MilliArcSeconds};
 
     use super::{
-        Duration, Position, Receiver, Settings, SettingsTable, Wanted, check, dump, position_set, set,
-        status, watch,
+        Duration, InternalDelay, Position, Receiver, Settings, SettingsTable, Wanted, check, dump,
+        position_set, set, status, watch,
     };
     use crate::events::Events;
     use crate::m12::{AG, AQ, AS, AW, AY, AZ, GC, GD, GE, GF, SM};
@@ -400,16 +411,23 @@ mod tests {
     use crate::receiver::fake::FakePort;
 
     const SHORT: Duration = Duration::from_millis(200);
+    /// Rev M's first serial (manual, p. 124).
+    const SERIAL: u32 = 404_426;
     const HELD: Position = Position {
         latitude: MilliArcSeconds(123_456_789),
         longitude: MilliArcSeconds(-98_765_432),
         height: Centimeters(4_321),
     };
 
-    fn wanted() -> Wanted {
+    fn internal() -> InternalDelay {
+        InternalDelay::new(SERIAL, None).expect("in the table")
+    }
+
+    fn settings() -> Settings {
         let text = r#"
             pulse_offset_ns = 999999000
-            cable_delay_ns = 48
+            measurement_cable_delay_ns = 5
+            antenna_cable_delay_ns = 60
             time_mode = "utc"
             mask_angle_deg = 5
             atmospheric_correction = "both"
@@ -417,13 +435,17 @@ mod tests {
             traim = "on"
             traim_alarm_limit_ns = 500
         "#;
-        toml::from_str::<Settings>(text).expect("parses").wanted().expect("valid")
+        toml::from_str::<Settings>(text).expect("parses")
+    }
+
+    fn wanted() -> Wanted {
+        settings().wanted(internal()).expect("valid")
     }
 
     fn values(w: &Wanted) -> HashMap<smartclock_gps::oncore::MessageId, Vec<u8>> {
         HashMap::from([
             (AY, w.pulse_offset.encode()),
-            (AZ, w.cable_delay.encode()),
+            (AZ, w.cable_delays.total().encode()),
             (AW, w.time_mode.encode()),
             (AG, w.mask_angle.encode()),
             (AQ, w.atmospheric_correction.encode()),
@@ -503,11 +525,10 @@ mod tests {
     #[test]
     fn dump_round_trips_through_the_config() {
         let w = wanted();
-        let text = dump(&mut receiver(values(&w), true)).expect("runs");
-        assert_eq!(
-            toml::from_str::<SettingsTable>(&text).expect("parses").settings.wanted().expect("valid"),
-            w
-        );
+        let text = dump(&mut receiver(values(&w), true), internal(), &settings()).expect("runs");
+        let table = toml::from_str::<SettingsTable>(&text).expect("parses");
+        assert_eq!(table.serial, SERIAL);
+        assert_eq!(table.settings.wanted(internal()).expect("valid"), w);
     }
 
     #[test]
