@@ -14,7 +14,7 @@ use crate::m12::{
     PositionStatus, PulseControl, PulseOffset, Setting, TimeMode, Traim, TraimAlarmLimit, TraimSolution,
     TraimStatus,
 };
-use crate::receiver::{Port, Receiver};
+use crate::receiver::{Kind, Port, Receiver};
 
 /// How long position hold may take to show in `@@Ha` after `@@Gd` 1.
 const HOLD_TIMEOUT: Duration = Duration::from_secs(30);
@@ -25,6 +25,7 @@ const SURVEY_REPORT_EVERY: Duration = Duration::from_secs(60);
 const HALF_DEGREES_PER_DEGREE: f64 = 2.0;
 const MILLISECONDS_PER_SECOND: f64 = 1000.0;
 const DOP_PER_TENTH: f64 = 0.1;
+const NO_SAVE: &str = "@@Sm: none on this receiver (not an SSR-M8)";
 
 /// What to do with a setting that differs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,7 +127,7 @@ pub(crate) fn set<P: Port>(receiver: &mut Receiver<P>, wanted: &Wanted, send: bo
     let apply = if send { Apply::Send } else { Apply::Show };
     let differ = settings(receiver, wanted, apply)?;
     if send {
-        save(receiver)
+        keep(receiver)
     } else {
         if differ > 0 {
             println!("{differ} to set; --yes sends them and saves");
@@ -135,7 +136,24 @@ pub(crate) fn set<P: Port>(receiver: &mut Receiver<P>, wanted: &Wanted, send: bo
     }
 }
 
+/// After a change: saved if the receiver has `@@Sm`, else said to last
+/// only as long as its power.
+fn keep<P: Port>(receiver: &mut Receiver<P>) -> Result<bool> {
+    match receiver.kind()? {
+        Kind::SsrM8 => save(receiver),
+        Kind::Other => {
+            println!("{NO_SAVE}; the change lasts while it has power or backup power");
+            Ok(true)
+        }
+    }
+}
+
+/// `save`: `@@Sm` 1; false if not saved or the receiver has no `@@Sm`.
 pub(crate) fn save<P: Port>(receiver: &mut Receiver<P>) -> Result<bool> {
+    if receiver.kind()? == Kind::Other {
+        println!("{NO_SAVE}");
+        return Ok(false);
+    }
     let saved = receiver.save()?;
     println!("@@Sm save: {}", if saved { "saved" } else { "NOT SAVED" });
     Ok(saved)
@@ -198,7 +216,7 @@ pub(crate) fn position_set<P: Port>(
     let status = await_hold(receiver, HOLD_TIMEOUT)?;
     print_hold(&status);
     print_offset("held position from @@As", status.unfiltered, position);
-    save(receiver)
+    keep(receiver)
 }
 
 fn await_hold<P: Port>(receiver: &mut Receiver<P>, within: Duration) -> Result<PositionStatus> {
@@ -236,7 +254,7 @@ pub(crate) fn survey<P: Port>(receiver: &mut Receiver<P>, send: bool, wait: bool
         let status = receiver.status()?;
         if status.status.holding() && !status.status.surveying() {
             print_hold(&status);
-            return save(receiver);
+            return keep(receiver);
         }
         if start.elapsed() >= SURVEY_TIMEOUT {
             bail!("survey not finished after {SURVEY_TIMEOUT:?}");
@@ -399,7 +417,7 @@ mod tests {
 
     use super::{
         Duration, InternalDelay, Position, Receiver, Settings, SettingsTable, Wanted, check, dump,
-        position_set, set, status, watch,
+        position_set, save, set, status, watch,
     };
     use crate::events::Events;
     use crate::m12::{AG, AQ, AS, AW, AY, AZ, GC, GD, GE, GF, SM};
@@ -458,6 +476,35 @@ mod tests {
         holding: bool,
     ) -> Receiver<FakePort> {
         Receiver::new(FakePort::new(values, holding, HELD), Events::none()).with_timeout(SHORT)
+    }
+
+    fn m12(values: HashMap<smartclock_gps::oncore::MessageId, Vec<u8>>, holding: bool) -> Receiver<FakePort> {
+        Receiver::new(FakePort::m12(values, holding, HELD), Events::none()).with_timeout(SHORT)
+    }
+
+    #[test]
+    fn an_m12_is_polled_and_not_saved() {
+        let w = wanted();
+        let mut v = values(&w);
+        v.insert(AY, vec![0, 0, 0, 0]);
+        let mut r = m12(v, true);
+        assert!(set(&mut r, &w, true).expect("runs"));
+        assert_eq!(r.port().commands, [AY]);
+        assert!(check(&mut r, &w, Some(HELD)).expect("runs"));
+        assert!(status(&mut r).expect("runs"));
+        assert!(watch(&mut r, Some(2)).expect("runs"));
+        assert!(!save(&mut r).expect("runs"));
+        assert_eq!(r.port().commands, [AY]);
+    }
+
+    #[test]
+    fn an_m12_holds_without_saving() {
+        let target =
+            Position { latitude: MilliArcSeconds(1), longitude: MilliArcSeconds(2), height: Centimeters(3) };
+        let mut r = m12(values(&wanted()), false);
+        assert!(position_set(&mut r, target, true).expect("runs"));
+        assert_eq!(r.port().commands, [GD, AS, GD]);
+        assert!(r.port().holding);
     }
 
     #[test]

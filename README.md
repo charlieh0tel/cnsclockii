@@ -74,7 +74,7 @@ without a config.
 | `check` | each setting against the config, `@@Ha`'s hold, and `@@As` against `[position]` if given; exit 1 on a difference |
 | `set [--yes]` | the commands for each setting that differs; `--yes` sends them, checks each answer and saves (`@@Sm` 1) |
 | `dump` | the receiver's settings as `[settings]`; needs the config to split `@@Az` |
-| `save [--yes]` | `@@Sm` 1 |
+| `save [--yes]` | `@@Sm` 1; exit 1 on a receiver without it |
 | `position show` | distances between `@@As`, the held position and `[position]` |
 | `position set (--latitude D --longitude D --height M \| --from-config) [--yes]` | `@@Gd` 0, `@@As`, `@@Gd` 1, waits for the hold, saves |
 | `survey [--yes] [--wait]` | `@@Gd` 3, auto-survey (10,000 fixes, about 2.8 h) ending in hold; `--wait` follows it and saves |
@@ -102,6 +102,25 @@ ellipsoid (`@@As` type 0).
   string leaves out the 0xFF.
 - It streams `@@Ha`, `@@Hn`, `@@Wo` (CNS's own) and `@@Bb`; the tool
   skips those it does not read.
+
+## Other receivers
+
+`@@Cj`'s model line says which: one naming an SSR-M8 is taken as above;
+any other, such as the M12+, as polled with no `@@Sm`:
+
+- `@@Ha` and `@@Hn` are polled (rate 0, M12+ guide pp. 157, 167), a
+  second apart; on an SSR-M8 they are only read, as rate 0 would stop
+  its stream (p. 32).
+- `set --yes`, `position set --yes` and `survey --yes --wait` skip
+  `@@Sm` and say so: the settings last while the receiver has power or
+  backup power (p. 13).
+
+Seen on one M12+ timing receiver in a Rev E clock (`@@Cj`: SFTW P/N
+61-G10268A, APR 28 2004, MODEL P273T12T17):
+nothing streamed; `@@Gf` read 29685, outside the guide's 3 to 10,000;
+the `@@Ha` date was 1024 weeks early (a GPS week rollover); `@@As` was
+never taken, with a 3-D fix and `@@Gd` 0 or without, so `@@Gd` 1 held
+at the old position and lost the fix: hold only by `survey`.
 
 The M12+ codecs here move to smartclock-gps-m12, a crate beside
 smartclock-gps, once it is released.
