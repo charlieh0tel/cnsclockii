@@ -19,10 +19,10 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, Parser, Subcommand};
 
-use crate::config::Config;
+use crate::config::{Clock, Config};
 use crate::events::Events;
 use crate::geo::Geodetic;
 use crate::receiver::Receiver;
@@ -148,11 +148,18 @@ fn run(cli: Cli) -> Result<bool> {
             })
     );
     let config = load_config(&cli, required)?;
-    let device = cli
-        .device
-        .clone()
-        .or_else(|| config.as_ref().map(|c| c.device.clone()))
-        .context("no device: give --device or a config")?;
+    let clock = config.as_ref().map(|c| c.clock(cli.device.as_deref()));
+    let chosen = || -> Result<&Clock> {
+        match &clock {
+            Some(Ok(clock)) => Ok(clock),
+            Some(Err(error)) => Err(anyhow!("{error:#}")),
+            None => bail!("this needs the config"),
+        }
+    };
+    let device = match &cli.device {
+        Some(device) => device.clone(),
+        None => chosen().context("no device: give --device or a config")?.device.clone(),
+    };
     let events = config.as_ref().and_then(|c| c.events.clone()).map_or_else(Events::none, Events::to_file);
     let port = serialport::new(device.to_string_lossy(), BAUD)
         .timeout(PORT_READ_TIMEOUT)
@@ -161,13 +168,13 @@ fn run(cli: Cli) -> Result<bool> {
     let mut receiver = Receiver::new(port, events);
     let configured = commands::configured_position(config.as_ref())?;
     let needed = || config.as_ref().context("this needs the config");
-    let wanted = || -> Result<config::Wanted> { needed()?.wanted() };
+    let wanted = || -> Result<config::Wanted> { needed()?.wanted(chosen()?) };
     match cli.command {
         Command::Check => commands::check(&mut receiver, &wanted()?, configured),
         Command::Set(send) => commands::set(&mut receiver, &wanted()?, send.yes),
         Command::Dump => {
-            let config = needed()?;
-            print!("{}", commands::dump(&mut receiver, config.internal_delay()?, &config.settings)?);
+            let settings = &needed()?.settings;
+            print!("{}", commands::dump(&mut receiver, chosen()?.internal_delay()?, settings)?);
             Ok(true)
         }
         Command::Save(send) => {
@@ -193,7 +200,7 @@ fn run(cli: Cli) -> Result<bool> {
                     ..
                 } => Geodetic { latitude_deg, longitude_deg, ellipsoid_height_m }.to_position()?,
                 PositionSource { .. } => {
-                    anyhow::bail!("give --latitude, --longitude and --height, or --from-config")
+                    bail!("give --latitude, --longitude and --height, or --from-config")
                 }
             };
             commands::position_set(&mut receiver, position, send.yes)

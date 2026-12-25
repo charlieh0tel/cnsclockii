@@ -158,11 +158,7 @@ pub(crate) fn dump<P: Port>(
         traim: receiver.query::<Traim>()?,
         traim_alarm_limit: receiver.query::<TraimAlarmLimit>()?,
     };
-    Ok(toml::to_string(&SettingsTable {
-        serial: internal.serial,
-        internal_delay_ns: internal.configured_ns(),
-        settings: Settings::from_wanted(&wanted),
-    })?)
+    Ok(toml::to_string(&SettingsTable { settings: Settings::from_wanted(&wanted) })?)
 }
 
 /// `position show`: the mode, and distances between `@@As`, the held
@@ -527,7 +523,6 @@ mod tests {
         let w = wanted();
         let text = dump(&mut receiver(values(&w), true), internal(), &settings()).expect("runs");
         let table = toml::from_str::<SettingsTable>(&text).expect("parses");
-        assert_eq!(table.serial, SERIAL);
         assert_eq!(table.settings.wanted(internal()).expect("valid"), w);
     }
 
