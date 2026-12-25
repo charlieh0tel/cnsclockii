@@ -33,6 +33,8 @@ pub(crate) const HA: MessageId = MessageId::new(*b"Ha");
 pub(crate) const HN: MessageId = MessageId::new(*b"Hn");
 pub(crate) const CJ: MessageId = MessageId::new(*b"Cj");
 pub(crate) const SM: MessageId = MessageId::new(*b"Sm");
+pub(crate) const CF: MessageId = MessageId::new(*b"Cf");
+pub(crate) const GB: MessageId = MessageId::new(*b"Gb");
 
 const HA_LENGTH: usize = 154;
 const HN_LENGTH: usize = 78;
@@ -44,9 +46,11 @@ const CHANNELS: usize = 12;
 /// skipped.
 pub(crate) fn frame_length(id: MessageId) -> Option<usize> {
     let data = match id {
+        CF => 0,
         AW | AG | AQ | GC | GD | GE | SM => 1,
         GF => 2,
         AY | AZ => 4,
+        GB => 10,
         AS => 13,
         HA => return Some(HA_LENGTH),
         HN => return Some(HN_LENGTH),
@@ -278,6 +282,95 @@ impl Setting for TraimAlarmLimit {
 impl fmt::Display for TraimAlarmLimit {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{} ns", u32::from(self.0.0) * NANOSECONDS_PER_HUNDRED)
+    }
+}
+
+/// `@@Gb`, the date and time, and the offset from GMT that its messages
+/// show (p. 140).  Taken only while no satellite is tracked, as after
+/// `@@Cf`; otherwise answered with the receiver's own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CombinedTime {
+    pub(crate) year: u16,
+    pub(crate) month: u8,
+    pub(crate) day: u8,
+    pub(crate) hour: u8,
+    pub(crate) minute: u8,
+    pub(crate) second: u8,
+    pub(crate) gmt_offset: GmtOffset,
+}
+
+/// Hours and minutes from GMT; `negative` west of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct GmtOffset {
+    pub(crate) negative: bool,
+    pub(crate) hours: u8,
+    pub(crate) minutes: u8,
+}
+
+/// `@@Gb`'s offset sign bytes (p. 141).
+const GMT_POSITIVE: u8 = 0;
+const GMT_NEGATIVE: u8 = 255;
+
+impl Setting for CombinedTime {
+    const ID: MessageId = GB;
+    const WIDTH: usize = 10;
+    const MEANING: &'static str = "date and time";
+
+    fn write(&self, writer: &mut Writer) {
+        writer
+            .u8(self.month)
+            .u8(self.day)
+            .u16(self.year)
+            .u8(self.hour)
+            .u8(self.minute)
+            .u8(self.second)
+            .u8(if self.gmt_offset.negative { GMT_NEGATIVE } else { GMT_POSITIVE })
+            .u8(self.gmt_offset.hours)
+            .u8(self.gmt_offset.minutes);
+    }
+
+    fn read(reader: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        let month = reader.u8("month")?;
+        let day = reader.u8("day")?;
+        let year = reader.u16("year")?;
+        let hour = reader.u8("hour")?;
+        let minute = reader.u8("minute")?;
+        let second = reader.u8("second")?;
+        let negative = match reader.u8("GMT offset sign")? {
+            GMT_POSITIVE => false,
+            GMT_NEGATIVE => true,
+            other => return Err(reader.invalid("GMT offset sign", other)),
+        };
+        let hours = reader.u8("GMT offset hours")?;
+        let minutes = reader.u8("GMT offset minutes")?;
+        Ok(Self {
+            year,
+            month,
+            day,
+            hour,
+            minute,
+            second,
+            gmt_offset: GmtOffset { negative, hours, minutes },
+        })
+    }
+}
+
+impl fmt::Display for CombinedTime {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let o = self.gmt_offset;
+        write!(
+            f,
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}, GMT offset {}{:02}:{:02}",
+            self.year,
+            self.month,
+            self.day,
+            self.hour,
+            self.minute,
+            self.second,
+            if o.negative { '-' } else { '+' },
+            o.hours,
+            o.minutes
+        )
     }
 }
 
@@ -764,10 +857,10 @@ pub(crate) mod tests {
 
     use super::{
         AG, AQ, AS, AW, AY, AZ, Antenna, AtmosphericCorrection, CHANNEL_USED_FOR_TIME, CableDelay,
-        Centimeters, GC, GD, GE, GF, HA_LENGTH, HN_LENGTH, HoldPosition, HundredNanoseconds, MAX_FRAME,
-        MaskAngle, MessageId, MilliArcSeconds, Nanoseconds, OVERHEAD, Position, PositionControl,
-        PositionStatus, PulseControl, PulseOffset, ReceiverStatus, Setting, TimeMode, Traim, TraimAlarmLimit,
-        TraimSolution, TraimStatus, Writer, receiver_id,
+        Centimeters, CombinedTime, GC, GD, GE, GF, GmtOffset, HA_LENGTH, HN_LENGTH, HoldPosition,
+        HundredNanoseconds, MAX_FRAME, MaskAngle, MessageId, MilliArcSeconds, Nanoseconds, OVERHEAD,
+        Position, PositionControl, PositionStatus, PulseControl, PulseOffset, ReceiverStatus, Setting,
+        TimeMode, Traim, TraimAlarmLimit, TraimSolution, TraimStatus, Writer, receiver_id,
     };
 
     fn frame(id: MessageId, data: &[u8]) -> Vec<u8> {
@@ -888,6 +981,28 @@ pub(crate) mod tests {
         assert_eq!(traim.solution, TraimSolution::Alarm);
         assert_eq!(traim.sawtooth, Nanoseconds(-2));
         assert_eq!(traim.removed_svids(), [1, 3]);
+    }
+
+    const SOME_TIME: CombinedTime = CombinedTime {
+        year: 2026,
+        month: 12,
+        day: 25,
+        hour: 3,
+        minute: 4,
+        second: 5,
+        gmt_offset: GmtOffset { negative: true, hours: 8, minutes: 0 },
+    };
+    /// `@@Gb`'s offset sign, after the date and time.
+    const SIGN_INDEX: usize = 7;
+
+    #[test]
+    fn combined_time_round_trips() {
+        let data = SOME_TIME.encode();
+        assert_eq!(data.len(), CombinedTime::WIDTH);
+        assert_eq!(CombinedTime::decode(&data).expect("decodes"), SOME_TIME);
+        let mut odd_sign = data;
+        odd_sign[SIGN_INDEX] = 1;
+        assert!(CombinedTime::decode(&odd_sign).is_err());
     }
 
     #[test]

@@ -50,7 +50,14 @@ enum Command {
     /// Every setting against the config, the hold and the configured position.
     Check,
     /// Show the settings that differ from the config; with --yes, set and save them.
-    Set(Send),
+    Set {
+        #[command(flatten)]
+        send: Send,
+        /// First `@@Cf` (set to defaults) and `@@Gb` (the date and time,
+        /// from the host); not on an SSR-M8.
+        #[arg(long)]
+        reset: bool,
+    },
     /// The receiver's settings as the config's; `@@Az` split as the config splits it.
     Dump,
     /// Save every setting to the receiver's nonvolatile memory (`@@Sm`).
@@ -140,7 +147,7 @@ fn run(cli: Cli) -> Result<bool> {
     let required = matches!(
         &cli.command,
         Command::Check
-            | Command::Set(_)
+            | Command::Set { .. }
             | Command::Dump
             | Command::Position(PositionCommand::Set {
                 source: PositionSource { from_config: true, .. },
@@ -171,7 +178,7 @@ fn run(cli: Cli) -> Result<bool> {
     let wanted = || -> Result<config::Wanted> { needed()?.wanted(chosen()?) };
     match cli.command {
         Command::Check => commands::check(&mut receiver, &wanted()?, configured),
-        Command::Set(send) => commands::set(&mut receiver, &wanted()?, send.yes),
+        Command::Set { send, reset } => commands::set(&mut receiver, &wanted()?, send.yes, reset),
         Command::Dump => {
             let settings = &needed()?.settings;
             print!("{}", commands::dump(&mut receiver, chosen()?.internal_delay()?, settings)?);
