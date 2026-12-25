@@ -10,9 +10,9 @@ use smartclock_gps::oncore::encode;
 use crate::config::{CableDelays, InternalDelay, Settings, SettingsTable, Wanted};
 use crate::geo::offset_m;
 use crate::m12::{
-    AtmosphericCorrection, CableDelay, HoldPosition, MAX_FRAME, MaskAngle, Position, PositionControl,
-    PositionStatus, PulseControl, PulseOffset, Setting, TimeMode, Traim, TraimAlarmLimit, TraimSolution,
-    TraimStatus,
+    AtmosphericCorrection, CableDelay, CombinedTime, GmtOffset, HoldPosition, MAX_FRAME, MaskAngle, Position,
+    PositionControl, PositionStatus, PulseControl, PulseOffset, Setting, TimeMode, Traim, TraimAlarmLimit,
+    TraimSolution, TraimStatus,
 };
 use crate::receiver::{Kind, Port, Receiver};
 
@@ -122,8 +122,58 @@ pub(crate) fn check<P: Port>(
     Ok(differ == 0 && status.status.holding() && position_ok)
 }
 
+/// The host's time now, as `@@Gb` takes it: UTC.
+fn host_time() -> Result<CombinedTime> {
+    let now = jiff::tz::TimeZone::UTC.to_datetime(jiff::Timestamp::now());
+    let byte = |value: i8| u8::try_from(value).context("a negative date or time field");
+    Ok(CombinedTime {
+        year: u16::try_from(now.year()).context("a year before 0")?,
+        month: byte(now.month())?,
+        day: byte(now.day())?,
+        hour: byte(now.hour())?,
+        minute: byte(now.minute())?,
+        second: byte(now.second())?,
+        gmt_offset: GmtOffset::default(),
+    })
+}
+
+/// `set --reset`: `@@Cf`, then `@@Gb` with the host's UTC, which the
+/// receiver takes as it tracks nothing yet: from that date it counts GPS
+/// weeks, past a 1024-week rollover its firmware may not know.
+fn reset<P: Port>(receiver: &mut Receiver<P>, send: bool) -> Result<()> {
+    ensure!(
+        receiver.kind()? == Kind::Other,
+        "--reset is refused on an SSR-M8: @@Cf would set the messages it streams to polled"
+    );
+    if !send {
+        println!(
+            "would send @@Cf (defaults; almanac, ephemeris, time and date cleared), @@Gb (the host's UTC), then every setting"
+        );
+        return Ok(());
+    }
+    receiver.reset()?;
+    println!("@@Cf set to defaults: done");
+    let time = host_time()?;
+    let answer = receiver.set(&time)?;
+    if answer == time {
+        println!("{} {}: {answer}", CombinedTime::ID, CombinedTime::MEANING);
+    } else {
+        println!("{} {}: answered {answer}, not {time}: NOT TAKEN", CombinedTime::ID, CombinedTime::MEANING);
+    }
+    Ok(())
+}
+
 /// `set`: the settings that differ, shown or sent; saved if any were sent.
-pub(crate) fn set<P: Port>(receiver: &mut Receiver<P>, wanted: &Wanted, send: bool) -> Result<bool> {
+/// With `reset`, the receiver is reset first, and its date set.
+pub(crate) fn set<P: Port>(
+    receiver: &mut Receiver<P>,
+    wanted: &Wanted,
+    send: bool,
+    with_reset: bool,
+) -> Result<bool> {
+    if with_reset {
+        reset(receiver, send)?;
+    }
     let apply = if send { Apply::Send } else { Apply::Show };
     let differ = settings(receiver, wanted, apply)?;
     if send {
@@ -420,7 +470,7 @@ mod tests {
         position_set, save, set, status, watch,
     };
     use crate::events::Events;
-    use crate::m12::{AG, AQ, AS, AW, AY, AZ, GC, GD, GE, GF, SM};
+    use crate::m12::{AG, AQ, AS, AW, AY, AZ, CF, GB, GC, GD, GE, GF, SM};
     use crate::m12::{HoldPosition, Setting};
     use crate::receiver::fake::FakePort;
 
@@ -488,13 +538,28 @@ mod tests {
         let mut v = values(&w);
         v.insert(AY, vec![0, 0, 0, 0]);
         let mut r = m12(v, true);
-        assert!(set(&mut r, &w, true).expect("runs"));
+        assert!(set(&mut r, &w, true, false).expect("runs"));
         assert_eq!(r.port().commands, [AY]);
         assert!(check(&mut r, &w, Some(HELD)).expect("runs"));
         assert!(status(&mut r).expect("runs"));
         assert!(watch(&mut r, Some(2)).expect("runs"));
         assert!(!save(&mut r).expect("runs"));
         assert_eq!(r.port().commands, [AY]);
+    }
+
+    #[test]
+    fn reset_sets_defaults_then_the_date_then_what_differs() {
+        let w = wanted();
+        let mut v = values(&w);
+        v.insert(AY, vec![0, 0, 0, 0]);
+        let mut r = m12(v.clone(), true);
+        assert!(set(&mut r, &w, false, true).expect("runs"));
+        assert!(r.port().commands.is_empty());
+        assert!(set(&mut r, &w, true, true).expect("runs"));
+        assert_eq!(r.port().commands, [CF, GB, AY]);
+        let mut ssr = receiver(v, true);
+        assert!(set(&mut ssr, &w, true, true).is_err());
+        assert!(ssr.port().commands.is_empty());
     }
 
     #[test]
@@ -530,7 +595,7 @@ mod tests {
         let mut v = values(&w);
         v.insert(AY, vec![0, 0, 0, 0]);
         let mut r = receiver(v, true);
-        assert!(set(&mut r, &w, false).expect("runs"));
+        assert!(set(&mut r, &w, false, false).expect("runs"));
         assert!(r.port().commands.is_empty());
     }
 
@@ -541,7 +606,7 @@ mod tests {
         v.insert(AY, vec![0, 0, 0, 0]);
         v.insert(GF, vec![0, 7]);
         let mut r = receiver(v, true);
-        assert!(set(&mut r, &w, true).expect("runs"));
+        assert!(set(&mut r, &w, true, false).expect("runs"));
         assert_eq!(r.port().commands, [AY, GF, SM]);
         assert!(r.port().saved);
     }

@@ -8,7 +8,9 @@ use smartclock_gps::oncore::{Deframer, Lengths, MessageId, encode};
 use thiserror::Error;
 
 use crate::events::Events;
-use crate::m12::{self, CJ, HA, HN, MAX_FRAME, PositionStatus, SAVE_ALL, SAVED, SM, Setting, TraimStatus};
+use crate::m12::{
+    self, CF, CJ, HA, HN, MAX_FRAME, PositionStatus, SAVE_ALL, SAVED, SM, Setting, TraimStatus,
+};
 use crate::wire::DecodeError;
 
 /// How long an answer, or a streamed message, may take.
@@ -190,6 +192,14 @@ impl<P: Port> Receiver<P> {
         Ok(saved)
     }
 
+    /// `@@Cf`: every setting to its default, and the almanac, ephemeris,
+    /// time and date cleared; every message then polled (M12+ guide, p. 124).
+    pub(crate) fn reset(&mut self) -> Result<(), ReceiverError> {
+        self.transact(CF, &[])?;
+        self.last_poll = None;
+        self.events.record(&format!("{CF} set to defaults")).map_err(ReceiverError::Events)
+    }
+
     /// The next second's `@@Ha`, streamed or polled.
     pub(crate) fn status(&mut self) -> Result<PositionStatus, ReceiverError> {
         let ha = match self.kind()? {
@@ -239,7 +249,7 @@ pub(crate) mod fake {
 
     use std::collections::HashMap;
 
-    use super::{CJ, HA, HN, MAX_FRAME, MessageId, POLL_ONCE, Port, SAVE_ALL, SM, encode, io};
+    use super::{CF, CJ, HA, HN, MAX_FRAME, MessageId, POLL_ONCE, Port, SAVE_ALL, SM, encode, io};
     use crate::m12::{AS, GD, HoldPosition, Position, QUERY_BYTE, Setting, tests::ha_data};
 
     const HELD: u16 = 0x8020;
@@ -319,6 +329,9 @@ pub(crate) mod fake {
                     self.saved = body == [SAVE_ALL];
                     self.push(id, &[u8::from(self.saved)]);
                 }
+            } else if id == CF {
+                self.commands.push(id);
+                self.push(id, &[]);
             } else if id == CJ {
                 let identity = if self.polled { M12_IDENTITY } else { SSR_M8_IDENTITY };
                 let mut data = identity.as_bytes().to_vec();

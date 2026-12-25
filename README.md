@@ -72,7 +72,7 @@ without a config.
 | Command | Does |
 | ------- | ---- |
 | `check` | each setting against the config, `@@Ha`'s hold, and `@@As` against `[position]` if given; exit 1 on a difference |
-| `set [--yes]` | the commands for each setting that differs; `--yes` sends them, checks each answer and saves (`@@Sm` 1) |
+| `set [--reset] [--yes]` | the commands for each setting that differs; `--yes` sends them, checks each answer and saves (`@@Sm` 1); `--reset` first sends `@@Cf` and `@@Gb` (not on an SSR-M8) |
 | `dump` | the receiver's settings as `[settings]`; needs the config to split `@@Az` |
 | `save [--yes]` | `@@Sm` 1; exit 1 on a receiver without it |
 | `position show` | distances between `@@As`, the held position and `[position]` |
@@ -114,6 +114,11 @@ any other, such as the M12+, as polled with no `@@Sm`:
 - `set --yes`, `position set --yes` and `survey --yes --wait` skip
   `@@Sm` and say so: the settings last while the receiver has power or
   backup power (p. 13).
+- `set --reset` sends `@@Cf` (defaults; almanac, ephemeris, time and
+  date cleared; every message polled, p. 124), then `@@Gb` with the
+  host's UTC, taken only while no satellite is tracked (p. 140), then
+  every setting that differs.  Refused on an SSR-M8, whose stream
+  `@@Cf` would stop.
 
 Seen on one M12+ timing receiver in a Rev E clock (`@@Cj`: SFTW P/N
 61-G10268A, APR 28 2004, MODEL P273T12T17):
