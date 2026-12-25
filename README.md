@@ -22,15 +22,18 @@ clone.
 
 A private file outside every repository, default
 `$XDG_CONFIG_HOME/bench/cns.toml`, else `~/.config/bench/cns.toml`
-(`--config` for another).  `dump` writes its `[settings]` table.
+(`--config` for another).  `dump` writes its `serial` and `[settings]`.
 
 ```toml
 device = "/dev/tty_cnsclockii"
 events = "/home/USER/.local/state/bench/cns-events.log"
+serial = 404426                 # the clock's, not @@Cj's: its internal delay
+# internal_delay_ns = 48        # optional; in place of the table's
 
 [settings]
 pulse_offset_ns = 999999000     # @@Ay
-cable_delay_ns = 48             # @@Az
+measurement_cable_delay_ns = 5  # @@Az, with the others; 0 if left out
+antenna_cable_delay_ns = 60     # @@Az; optional, left out it is not removed
 time_mode = "utc"               # @@Aw: gps, utc
 mask_angle_deg = 5              # @@Ag
 atmospheric_correction = "both" # @@Aq: none, ionospheric, tropospheric, both
@@ -44,11 +47,17 @@ longitude_deg = 0.0
 ellipsoid_height_m = 0.0
 ```
 
-`cable_delay_ns` is the sum the receiver gets: the unit's internal
-receiver delay (manual, p. 124: 48 ns for Rev L and M, antenna input
-to either 1PPS connector), the antenna cable delay and the measurement
-cable delay from the 1PPS connector (CNS, R. Hambly, by email,
-2026-11-30).  The example's 48 is the internal delay alone.
+`@@Az` is the sum of the clock's internal receiver delay (antenna input
+to either 1PPS connector), the measurement cable delay from the 1PPS
+connector and, if given, the antenna cable delay (CNS, R. Hambly, by
+email, 2026-11-30).  Left out, the 1PPS is timed at the antenna input,
+as for instruments sharing one antenna cable through a splitter.  The
+internal delay comes from `serial` through the manual's table (p. 124;
+B to I estimated there; Rev H's end, printed 404138, taken as 404318;
+Rev M's, open there, as 404999); a serial outside it is an error.
+`check` and `set` show the sum's parts.  `dump` splits `@@Az` as the
+config does: what is left after the internal and measurement delays is
+the antenna cable's.
 
 `--device` stands in for the config's port; commands that need no
 settings run without a config.
@@ -59,7 +68,7 @@ settings run without a config.
 | ------- | ---- |
 | `check` | each setting against the config, `@@Ha`'s hold, and `@@As` against `[position]` if given; exit 1 on a difference |
 | `set [--yes]` | the commands for each setting that differs; `--yes` sends them, checks each answer and saves (`@@Sm` 1) |
-| `dump` | the receiver's settings as `[settings]` |
+| `dump` | the receiver's settings as `serial` and `[settings]`; needs the config to split `@@Az` |
 | `save [--yes]` | `@@Sm` 1 |
 | `position show` | distances between `@@As`, the held position and `[position]` |
 | `position set (--latitude D --longitude D --height M \| --from-config) [--yes]` | `@@Gd` 0, `@@As`, `@@Gd` 1, waits for the hold, saves |

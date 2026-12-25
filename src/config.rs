@@ -1,7 +1,9 @@
-//! The private config: the receiver's port, the events log, the settings
-//! it should have and, if it is to be held anywhere, its position.  It is
-//! kept outside every repository (default `~/.config/bench/cns.toml`).
+//! The private config: the receiver's port, the events log, the clock's
+//! serial number, the settings it should have and, if it is to be held
+//! anywhere, its position.  It is kept outside every repository (default
+//! `~/.config/bench/cns.toml`).
 
+use std::fmt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -13,6 +15,7 @@ use crate::m12::{
     AtmosphericCorrection, CableDelay, MaskAngle, NANOSECONDS_PER_HUNDRED, PulseControl, PulseOffset,
     TimeMode, Traim, TraimAlarmLimit,
 };
+use crate::revision::{Revision, by_serial};
 
 /// The config file, as written.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -22,6 +25,11 @@ pub(crate) struct Config {
     pub(crate) device: PathBuf,
     /// Where each command that changes the receiver is logged; none if left out.
     pub(crate) events: Option<PathBuf>,
+    /// The clock's own serial number, not `@@Cj`'s: its revision and
+    /// internal receiver delay (manual, p. 124).
+    pub(crate) serial: u32,
+    /// In place of the revision's internal delay, e.g. one measured.
+    pub(crate) internal_delay_ns: Option<u32>,
     pub(crate) settings: Settings,
     /// The position-hold position; left out, the receiver's is left alone.
     pub(crate) position: Option<Geodetic>,
@@ -32,7 +40,12 @@ pub(crate) struct Config {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Settings {
     pub(crate) pulse_offset_ns: u32,
-    pub(crate) cable_delay_ns: u32,
+    /// From the 1PPS connector to the instrument; 0 if left out.
+    #[serde(default)]
+    pub(crate) measurement_cable_delay_ns: u32,
+    /// Left out, it is not removed: the 1PPS is timed at the antenna input.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) antenna_cable_delay_ns: Option<u32>,
     pub(crate) time_mode: TimeMode,
     pub(crate) mask_angle_deg: u8,
     pub(crate) atmospheric_correction: AtmosphericCorrection,
@@ -42,17 +55,115 @@ pub(crate) struct Settings {
     pub(crate) traim_alarm_limit_ns: u32,
 }
 
-/// A file holding only `[settings]`: what `dump` writes.
+/// What `dump` writes: the clock and `[settings]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct SettingsTable {
+    pub(crate) serial: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) internal_delay_ns: Option<u32>,
     pub(crate) settings: Settings,
+}
+
+/// The clock's internal receiver delay, antenna input to 1PPS connector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct InternalDelay {
+    pub(crate) serial: u32,
+    revision: &'static Revision,
+    /// The config's `internal_delay_ns`, in place of the revision's.
+    configured: Option<Nanoseconds<u32>>,
+}
+
+impl InternalDelay {
+    pub(crate) fn new(serial: u32, configured_ns: Option<u32>) -> Result<Self> {
+        let revision = by_serial(serial)
+            .with_context(|| format!("serial {serial} is not in the manual's table (p. 124)"))?;
+        Ok(Self { serial, revision, configured: configured_ns.map(Nanoseconds) })
+    }
+
+    pub(crate) fn delay(&self) -> Nanoseconds<u32> {
+        self.configured.unwrap_or(self.revision.internal_delay)
+    }
+
+    pub(crate) fn configured_ns(&self) -> Option<u32> {
+        self.configured.map(|delay| delay.0)
+    }
+}
+
+impl fmt::Display for InternalDelay {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let r = self.revision;
+        let estimated = if r.estimated { ", estimated" } else { "" };
+        match self.configured {
+            Some(delay) => {
+                write!(
+                    f,
+                    "internal {} ns (configured; {}: {} ns{estimated})",
+                    delay.0, r.name, r.internal_delay.0
+                )
+            }
+            None => write!(f, "internal {} ns ({}{estimated})", r.internal_delay.0, r.name),
+        }
+    }
+}
+
+/// What `@@Az` removes from the 1PPS: their sum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CableDelays {
+    pub(crate) internal: InternalDelay,
+    pub(crate) measurement: Nanoseconds<u32>,
+    /// None: not removed.
+    pub(crate) antenna: Option<Nanoseconds<u32>>,
+    total: CableDelay,
+}
+
+impl CableDelays {
+    fn new(
+        internal: InternalDelay,
+        measurement: Nanoseconds<u32>,
+        antenna: Option<Nanoseconds<u32>>,
+    ) -> Result<Self> {
+        let total = [measurement, antenna.unwrap_or(Nanoseconds(0))]
+            .iter()
+            .try_fold(internal.delay().0, |sum, delay| sum.checked_add(delay.0))
+            .context("the cable delays overflow")?;
+        Ok(Self { internal, measurement, antenna, total: CableDelay(Nanoseconds(total)) })
+    }
+
+    /// The receiver's `@@Az` split as the config splits it: what is left
+    /// after the internal and measurement delays is the antenna cable's,
+    /// shown if the config removes it or if it is not 0.
+    pub(crate) fn split(total: CableDelay, internal: InternalDelay, like: &Settings) -> Result<Self> {
+        let measurement = Nanoseconds(like.measurement_cable_delay_ns);
+        let antenna = total
+            .0
+            .0
+            .checked_sub(internal.delay().0)
+            .and_then(|rest| rest.checked_sub(measurement.0))
+            .with_context(|| format!("@@Az {total} is less than the internal and measurement delays"))?;
+        let antenna = (like.antenna_cable_delay_ns.is_some() || antenna != 0).then_some(Nanoseconds(antenna));
+        Self::new(internal, measurement, antenna)
+    }
+
+    pub(crate) fn total(&self) -> CableDelay {
+        self.total
+    }
+}
+
+impl fmt::Display for CableDelays {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "@@Az {} = {} + measurement {} ns", self.total, self.internal, self.measurement.0)?;
+        match self.antenna {
+            Some(delay) => write!(f, " + antenna cable {} ns", delay.0),
+            None => f.write_str("; antenna cable not removed: 1PPS at the antenna input"),
+        }
+    }
 }
 
 /// The settings as the receiver's messages carry them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Wanted {
     pub(crate) pulse_offset: PulseOffset,
-    pub(crate) cable_delay: CableDelay,
+    pub(crate) cable_delays: CableDelays,
     pub(crate) time_mode: TimeMode,
     pub(crate) mask_angle: MaskAngle,
     pub(crate) atmospheric_correction: AtmosphericCorrection,
@@ -61,8 +172,18 @@ pub(crate) struct Wanted {
     pub(crate) traim_alarm_limit: TraimAlarmLimit,
 }
 
-impl Settings {
+impl Config {
+    pub(crate) fn internal_delay(&self) -> Result<InternalDelay> {
+        InternalDelay::new(self.serial, self.internal_delay_ns)
+    }
+
     pub(crate) fn wanted(&self) -> Result<Wanted> {
+        self.settings.wanted(self.internal_delay()?)
+    }
+}
+
+impl Settings {
+    pub(crate) fn wanted(&self, internal: InternalDelay) -> Result<Wanted> {
         anyhow::ensure!(
             self.traim_alarm_limit_ns.is_multiple_of(NANOSECONDS_PER_HUNDRED),
             "traim_alarm_limit_ns {} is not a multiple of 100",
@@ -72,7 +193,11 @@ impl Settings {
             .context("traim_alarm_limit_ns out of range")?;
         Ok(Wanted {
             pulse_offset: PulseOffset(Nanoseconds(self.pulse_offset_ns)),
-            cable_delay: CableDelay(Nanoseconds(self.cable_delay_ns)),
+            cable_delays: CableDelays::new(
+                internal,
+                Nanoseconds(self.measurement_cable_delay_ns),
+                self.antenna_cable_delay_ns.map(Nanoseconds),
+            )?,
             time_mode: self.time_mode,
             mask_angle: MaskAngle(Degrees(self.mask_angle_deg)),
             atmospheric_correction: self.atmospheric_correction,
@@ -85,7 +210,8 @@ impl Settings {
     pub(crate) fn from_wanted(wanted: &Wanted) -> Self {
         Self {
             pulse_offset_ns: wanted.pulse_offset.0.0,
-            cable_delay_ns: wanted.cable_delay.0.0,
+            measurement_cable_delay_ns: wanted.cable_delays.measurement.0,
+            antenna_cable_delay_ns: wanted.cable_delays.antenna.map(|delay| delay.0),
             time_mode: wanted.time_mode,
             mask_angle_deg: wanted.mask_angle.0.0,
             atmospheric_correction: wanted.atmospheric_correction,
@@ -108,24 +234,34 @@ pub(crate) fn default_path() -> Result<PathBuf> {
 pub(crate) fn load(path: &Path) -> Result<Config> {
     let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     let config: Config = toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
-    config.settings.wanted().with_context(|| format!("checking {}", path.display()))?;
+    config.wanted().with_context(|| format!("checking {}", path.display()))?;
     Ok(config)
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        AtmosphericCorrection, Config, HundredNanoseconds, Nanoseconds, PulseOffset, Settings,
-        TraimAlarmLimit,
+        AtmosphericCorrection, CableDelay, CableDelays, Config, HundredNanoseconds, InternalDelay,
+        Nanoseconds, PulseOffset, Settings, TraimAlarmLimit,
     };
+
+    /// Rev M's first serial (manual, p. 124), 48 ns.
+    const REV_M_SERIAL: u32 = 404_426;
+    const REV_M_INTERNAL_NS: u32 = 48;
+    const MEASUREMENT_NS: u32 = 5;
+    const ANTENNA_NS: u32 = 60;
+    const MEASURED_INTERNAL_NS: u32 = 40;
+    const NOT_A_SERIAL: u32 = 1;
 
     const EXAMPLE: &str = r#"
 device = "/dev/tty_cnsclockii"
 events = "/var/tmp/cns-events.log"
+serial = 404426
 
 [settings]
 pulse_offset_ns = 999999000
-cable_delay_ns = 48
+measurement_cable_delay_ns = 5
+antenna_cable_delay_ns = 60
 time_mode = "utc"
 mask_angle_deg = 5
 atmospheric_correction = "both"
@@ -139,13 +275,21 @@ longitude_deg = 20.0
 ellipsoid_height_m = 30.0
 "#;
 
+    fn without_antenna() -> String {
+        EXAMPLE.replace("antenna_cable_delay_ns = 60\n", "")
+    }
+
     #[test]
     fn parses_the_example() {
         let config: Config = toml::from_str(EXAMPLE).expect("parses");
-        let wanted = config.settings.wanted().expect("valid");
+        let wanted = config.wanted().expect("valid");
         assert_eq!(wanted.pulse_offset, PulseOffset(Nanoseconds(999_999_000)));
         assert_eq!(wanted.traim_alarm_limit, TraimAlarmLimit(HundredNanoseconds(5)));
         assert_eq!(wanted.atmospheric_correction, AtmosphericCorrection::Both);
+        assert_eq!(
+            wanted.cable_delays.total(),
+            CableDelay(Nanoseconds(REV_M_INTERNAL_NS + MEASUREMENT_NS + ANTENNA_NS))
+        );
         assert!(config.position.is_some());
         assert_eq!(Settings::from_wanted(&wanted), config.settings);
     }
@@ -159,8 +303,47 @@ ellipsoid_height_m = 30.0
 
     #[test]
     fn rejects_unknown_keys_and_odd_alarm_limits() {
-        assert!(toml::from_str::<Config>(&EXAMPLE.replace("cable_delay_ns", "cable_delay")).is_err());
+        assert!(
+            toml::from_str::<Config>(&EXAMPLE.replace("measurement_cable_delay_ns", "cable_delay_ns"))
+                .is_err()
+        );
         let config: Config = toml::from_str(&EXAMPLE.replace("= 500", "= 550")).expect("parses");
-        assert!(config.settings.wanted().is_err());
+        assert!(config.wanted().is_err());
+    }
+
+    #[test]
+    fn the_antenna_and_measurement_cables_may_be_left_out() {
+        let text = without_antenna().replace("measurement_cable_delay_ns = 5\n", "");
+        let wanted = toml::from_str::<Config>(&text).expect("parses").wanted().expect("valid");
+        assert_eq!(wanted.cable_delays.total(), CableDelay(Nanoseconds(REV_M_INTERNAL_NS)));
+        assert!(wanted.cable_delays.to_string().ends_with("1PPS at the antenna input"));
+    }
+
+    #[test]
+    fn the_serial_must_be_in_the_table() {
+        let text = EXAMPLE.replace(&REV_M_SERIAL.to_string(), &NOT_A_SERIAL.to_string());
+        assert!(toml::from_str::<Config>(&text).expect("parses").wanted().is_err());
+        assert!(toml::from_str::<Config>(&EXAMPLE.replace("serial = 404426\n", "")).is_err());
+    }
+
+    #[test]
+    fn a_configured_internal_delay_replaces_the_table() {
+        let internal = InternalDelay::new(REV_M_SERIAL, Some(MEASURED_INTERNAL_NS)).expect("in the table");
+        assert_eq!(internal.delay(), Nanoseconds(MEASURED_INTERNAL_NS));
+        assert!(internal.to_string().contains("configured"));
+    }
+
+    #[test]
+    fn split_gives_the_rest_to_the_antenna_cable() {
+        let internal = InternalDelay::new(REV_M_SERIAL, None).expect("in the table");
+        let like: Config = toml::from_str(&without_antenna()).expect("parses");
+        let at_input = CableDelay(Nanoseconds(REV_M_INTERNAL_NS + MEASUREMENT_NS));
+        assert_eq!(CableDelays::split(at_input, internal, &like.settings).expect("splits").antenna, None);
+        let more = CableDelay(Nanoseconds(REV_M_INTERNAL_NS + MEASUREMENT_NS + ANTENNA_NS));
+        let split = CableDelays::split(more, internal, &like.settings).expect("splits");
+        assert_eq!(split.antenna, Some(Nanoseconds(ANTENNA_NS)));
+        assert!(
+            CableDelays::split(CableDelay(Nanoseconds(MEASUREMENT_NS)), internal, &like.settings).is_err()
+        );
     }
 }
