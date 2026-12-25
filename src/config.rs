@@ -1,6 +1,6 @@
-//! The private config: the receiver's port, the events log, the clock's
-//! serial number, the settings it should have and, if it is to be held
-//! anywhere, its position.  It is kept outside every repository (default
+//! The private config: the events log, the clocks it may be run on, the
+//! settings they should have and, if it is to be held anywhere, the
+//! position.  It is kept outside every repository (default
 //! `~/.config/bench/cns.toml`).
 
 use std::fmt;
@@ -21,15 +21,11 @@ use crate::revision::{Revision, by_serial};
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Config {
-    /// The receiver's serial port.
-    pub(crate) device: PathBuf,
     /// Where each command that changes the receiver is logged; none if left out.
     pub(crate) events: Option<PathBuf>,
-    /// The clock's own serial number, not `@@Cj`'s: its revision and
-    /// internal receiver delay (manual, p. 124).
-    pub(crate) serial: u32,
-    /// In place of the revision's internal delay, e.g. one measured.
-    pub(crate) internal_delay_ns: Option<u32>,
+    /// The clocks, `[[clock]]` each; the one plugged in is used.
+    #[serde(rename = "clock")]
+    pub(crate) clocks: Vec<Clock>,
     pub(crate) settings: Settings,
     /// The position-hold position; left out, the receiver's is left alone.
     pub(crate) position: Option<Geodetic>,
@@ -55,19 +51,30 @@ pub(crate) struct Settings {
     pub(crate) traim_alarm_limit_ns: u32,
 }
 
-/// What `dump` writes: the clock and `[settings]`.
+/// One CNS clock.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Clock {
+    /// The clock's own serial number, not `@@Cj`'s: its revision and
+    /// internal receiver delay (manual, p. 124).
+    pub(crate) serial: u32,
+    /// Its receiver's serial port: best a path naming this clock only,
+    /// such as `/dev/serial/by-id/...`.
+    pub(crate) device: PathBuf,
+    /// In place of the revision's internal delay, e.g. one measured.
+    pub(crate) internal_delay_ns: Option<u32>,
+}
+
+/// A file holding only `[settings]`: what `dump` writes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct SettingsTable {
-    pub(crate) serial: u32,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) internal_delay_ns: Option<u32>,
     pub(crate) settings: Settings,
 }
 
 /// The clock's internal receiver delay, antenna input to 1PPS connector.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct InternalDelay {
-    pub(crate) serial: u32,
+    serial: u32,
     revision: &'static Revision,
     /// The config's `internal_delay_ns`, in place of the revision's.
     configured: Option<Nanoseconds<u32>>,
@@ -83,10 +90,6 @@ impl InternalDelay {
     pub(crate) fn delay(&self) -> Nanoseconds<u32> {
         self.configured.unwrap_or(self.revision.internal_delay)
     }
-
-    pub(crate) fn configured_ns(&self) -> Option<u32> {
-        self.configured.map(|delay| delay.0)
-    }
 }
 
 impl fmt::Display for InternalDelay {
@@ -97,11 +100,13 @@ impl fmt::Display for InternalDelay {
             Some(delay) => {
                 write!(
                     f,
-                    "internal {} ns (configured; {}: {} ns{estimated})",
-                    delay.0, r.name, r.internal_delay.0
+                    "internal {} ns (clock {}, configured; {}: {} ns{estimated})",
+                    delay.0, self.serial, r.name, r.internal_delay.0
                 )
             }
-            None => write!(f, "internal {} ns ({}{estimated})", r.internal_delay.0, r.name),
+            None => {
+                write!(f, "internal {} ns (clock {}, {}{estimated})", r.internal_delay.0, self.serial, r.name)
+            }
         }
     }
 }
@@ -172,14 +177,61 @@ pub(crate) struct Wanted {
     pub(crate) traim_alarm_limit: TraimAlarmLimit,
 }
 
-impl Config {
+impl Clock {
     pub(crate) fn internal_delay(&self) -> Result<InternalDelay> {
         InternalDelay::new(self.serial, self.internal_delay_ns)
     }
+}
 
-    pub(crate) fn wanted(&self) -> Result<Wanted> {
-        self.settings.wanted(self.internal_delay()?)
+impl Config {
+    pub(crate) fn wanted(&self, clock: &Clock) -> Result<Wanted> {
+        self.settings.wanted(clock.internal_delay()?)
     }
+
+    /// The clock on `device` if given, else the one whose device is there.
+    pub(crate) fn clock(&self, device: Option<&Path>) -> Result<&Clock> {
+        self.choose(device, Path::exists, same_file)
+    }
+
+    fn choose(
+        &self,
+        device: Option<&Path>,
+        present: impl Fn(&Path) -> bool,
+        same: impl Fn(&Path, &Path) -> bool,
+    ) -> Result<&Clock> {
+        let named = |clock: &&Clock| device.is_none_or(|device| same(device, &clock.device));
+        let candidates: Vec<&Clock> =
+            self.clocks.iter().filter(named).filter(|c| present(&c.device)).collect();
+        match candidates.as_slice() {
+            [clock] => Ok(clock),
+            [] => match device {
+                Some(device) => anyhow::bail!("{} is no [[clock]]'s device", device.display()),
+                None => anyhow::bail!("no [[clock]]'s device is there"),
+            },
+            more => anyhow::bail!(
+                "clocks {} are all there: give --device",
+                more.iter().map(|c| c.serial.to_string()).collect::<Vec<_>>().join(", ")
+            ),
+        }
+    }
+
+    fn check(&self) -> Result<()> {
+        anyhow::ensure!(!self.clocks.is_empty(), "no [[clock]]");
+        for (i, clock) in self.clocks.iter().enumerate() {
+            anyhow::ensure!(
+                self.clocks[..i].iter().all(|c| c.serial != clock.serial && c.device != clock.device),
+                "clock {} repeats a serial or a device",
+                clock.serial
+            );
+            self.wanted(clock).with_context(|| format!("clock {}", clock.serial))?;
+        }
+        Ok(())
+    }
+}
+
+/// The same path, or two links to one device.
+fn same_file(a: &Path, b: &Path) -> bool {
+    a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
 }
 
 impl Settings {
@@ -234,12 +286,14 @@ pub(crate) fn default_path() -> Result<PathBuf> {
 pub(crate) fn load(path: &Path) -> Result<Config> {
     let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     let config: Config = toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
-    config.wanted().with_context(|| format!("checking {}", path.display()))?;
+    config.check().with_context(|| format!("checking {}", path.display()))?;
     Ok(config)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::{
         AtmosphericCorrection, CableDelay, CableDelays, Config, HundredNanoseconds, InternalDelay,
         Nanoseconds, PulseOffset, Settings, TraimAlarmLimit,
@@ -252,11 +306,22 @@ mod tests {
     const ANTENNA_NS: u32 = 60;
     const MEASURED_INTERNAL_NS: u32 = 40;
     const NOT_A_SERIAL: u32 = 1;
+    /// Rev E's first serial (manual, p. 124).
+    const REV_E_SERIAL: u32 = 404_056;
+    const REV_M_DEVICE: &str = "/dev/serial/by-id/m";
+    const REV_E_DEVICE: &str = "/dev/serial/by-id/e";
 
     const EXAMPLE: &str = r#"
-device = "/dev/tty_cnsclockii"
 events = "/var/tmp/cns-events.log"
+
+[[clock]]
 serial = 404426
+device = "/dev/serial/by-id/m"
+
+[[clock]]
+serial = 404056
+device = "/dev/serial/by-id/e"
+internal_delay_ns = 40
 
 [settings]
 pulse_offset_ns = 999999000
@@ -275,6 +340,11 @@ longitude_deg = 20.0
 ellipsoid_height_m = 30.0
 "#;
 
+    fn first_wanted(text: &str) -> super::Wanted {
+        let config: Config = toml::from_str(text).expect("parses");
+        config.wanted(&config.clocks[0]).expect("valid")
+    }
+
     fn without_antenna() -> String {
         EXAMPLE.replace("antenna_cable_delay_ns = 60\n", "")
     }
@@ -282,7 +352,8 @@ ellipsoid_height_m = 30.0
     #[test]
     fn parses_the_example() {
         let config: Config = toml::from_str(EXAMPLE).expect("parses");
-        let wanted = config.wanted().expect("valid");
+        config.check().expect("valid");
+        let wanted = config.wanted(&config.clocks[0]).expect("valid");
         assert_eq!(wanted.pulse_offset, PulseOffset(Nanoseconds(999_999_000)));
         assert_eq!(wanted.traim_alarm_limit, TraimAlarmLimit(HundredNanoseconds(5)));
         assert_eq!(wanted.atmospheric_correction, AtmosphericCorrection::Both);
@@ -308,13 +379,13 @@ ellipsoid_height_m = 30.0
                 .is_err()
         );
         let config: Config = toml::from_str(&EXAMPLE.replace("= 500", "= 550")).expect("parses");
-        assert!(config.wanted().is_err());
+        assert!(config.check().is_err());
     }
 
     #[test]
     fn the_antenna_and_measurement_cables_may_be_left_out() {
         let text = without_antenna().replace("measurement_cable_delay_ns = 5\n", "");
-        let wanted = toml::from_str::<Config>(&text).expect("parses").wanted().expect("valid");
+        let wanted = first_wanted(&text);
         assert_eq!(wanted.cable_delays.total(), CableDelay(Nanoseconds(REV_M_INTERNAL_NS)));
         assert!(wanted.cable_delays.to_string().ends_with("1PPS at the antenna input"));
     }
@@ -322,8 +393,10 @@ ellipsoid_height_m = 30.0
     #[test]
     fn the_serial_must_be_in_the_table() {
         let text = EXAMPLE.replace(&REV_M_SERIAL.to_string(), &NOT_A_SERIAL.to_string());
-        assert!(toml::from_str::<Config>(&text).expect("parses").wanted().is_err());
+        assert!(toml::from_str::<Config>(&text).expect("parses").check().is_err());
         assert!(toml::from_str::<Config>(&EXAMPLE.replace("serial = 404426\n", "")).is_err());
+        let repeated = EXAMPLE.replace(&REV_E_SERIAL.to_string(), &REV_M_SERIAL.to_string());
+        assert!(toml::from_str::<Config>(&repeated).expect("parses").check().is_err());
     }
 
     #[test]
@@ -345,5 +418,21 @@ ellipsoid_height_m = 30.0
         assert!(
             CableDelays::split(CableDelay(Nanoseconds(MEASUREMENT_NS)), internal, &like.settings).is_err()
         );
+    }
+
+    #[test]
+    fn the_clock_used_is_the_one_there_or_named() {
+        let config: Config = toml::from_str(EXAMPLE).expect("parses");
+        let same = |a: &Path, b: &Path| a == b;
+        let serial = |device: Option<&str>, there: &[&str]| {
+            let present = |path: &Path| there.iter().any(|d| path == Path::new(d));
+            config.choose(device.map(Path::new), present, same).map(|clock| clock.serial)
+        };
+        let both = [REV_M_DEVICE, REV_E_DEVICE];
+        assert_eq!(serial(None, &[REV_E_DEVICE]).expect("one there"), REV_E_SERIAL);
+        assert_eq!(serial(Some(REV_M_DEVICE), &both).expect("named"), REV_M_SERIAL);
+        assert!(serial(None, &both).is_err());
+        assert!(serial(None, &[]).is_err());
+        assert!(serial(Some(REV_M_DEVICE), &[REV_E_DEVICE]).is_err());
     }
 }

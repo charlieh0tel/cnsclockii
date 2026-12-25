@@ -22,12 +22,14 @@ clone.
 
 A private file outside every repository, default
 `$XDG_CONFIG_HOME/bench/cns.toml`, else `~/.config/bench/cns.toml`
-(`--config` for another).  `dump` writes its `serial` and `[settings]`.
+(`--config` for another).  `dump` writes its `[settings]` table.
 
 ```toml
-device = "/dev/tty_cnsclockii"
 events = "/home/USER/.local/state/bench/cns-events.log"
+
+[[clock]]                       # one per clock
 serial = 404426                 # the clock's, not @@Cj's: its internal delay
+device = "/dev/serial/by-id/usb-CNS_Systems_CNS_Clock_II_XXXXXXXX-if00-port0"
 # internal_delay_ns = 48        # optional; in place of the table's
 
 [settings]
@@ -59,8 +61,11 @@ Rev M's, open there, as 404999); a serial outside it is an error.
 config does: what is left after the internal and measurement delays is
 the antenna cable's.
 
-`--device` stands in for the config's port; commands that need no
-settings run without a config.
+The clock used is the one whose `device` is there; with two there,
+`--device` picks one.  A `/dev/serial/by-id/` path names one clock by
+its USB serial number.  `--device` alone, with no `[[clock]]` of that
+device, runs only commands that need no settings; those also run
+without a config.
 
 ## Commands
 
@@ -68,7 +73,7 @@ settings run without a config.
 | ------- | ---- |
 | `check` | each setting against the config, `@@Ha`'s hold, and `@@As` against `[position]` if given; exit 1 on a difference |
 | `set [--yes]` | the commands for each setting that differs; `--yes` sends them, checks each answer and saves (`@@Sm` 1) |
-| `dump` | the receiver's settings as `serial` and `[settings]`; needs the config to split `@@Az` |
+| `dump` | the receiver's settings as `[settings]`; needs the config to split `@@Az` |
 | `save [--yes]` | `@@Sm` 1 |
 | `position show` | distances between `@@As`, the held position and `[position]` |
 | `position set (--latitude D --longitude D --height M \| --from-config) [--yes]` | `@@Gd` 0, `@@As`, `@@Gd` 1, waits for the hold, saves |
