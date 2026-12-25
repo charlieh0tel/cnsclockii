@@ -7,6 +7,13 @@ into.  Messages per the M12+ User's Guide rev 6.X
 Clock II manual (2024, p. 76, `third_party/cns/`); framing and units
 from smartclock-gps.
 
+Tested on one CNS Clock II only: Rev M (manual, p. 124), with an
+SSR-M8F+ (`@@Cj`: FW V3.54, 15-Feb-22).  The manual (p. 3) lists other
+receivers, none tested: Motorola Oncore M12+(T), i-Lotus M12M, Synergy
+SSR-M8T, Synergy SSR-M8M.  `@@Sm` is an SSR-M8 extension (p. 73):
+`set --yes`, `save --yes`, `position set --yes` and
+`survey --yes --wait` need an SSR-M8.
+
 Build with `cargo build --release`; run the binary on that host.
 `make lint` and `make test` before each commit; `make hooks` once per
 clone.
@@ -36,6 +43,12 @@ latitude_deg = 0.0
 longitude_deg = 0.0
 ellipsoid_height_m = 0.0
 ```
+
+`cable_delay_ns` is the sum the receiver gets: the unit's internal
+receiver delay (manual, p. 124: 48 ns for Rev L and M, antenna input
+to either 1PPS connector), the antenna cable delay and the measurement
+cable delay from the 1PPS connector (CNS, R. Hambly, by email,
+2026-11-30).  The example's 48 is the internal delay alone.
 
 `--device` stands in for the config's port; commands that need no
 settings run without a config.
