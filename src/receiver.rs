@@ -1,5 +1,5 @@
 //! The receiver on its serial port: queries and commands, each answered by
-//! a message with the same ID, and the messages it streams.
+//! a message with the same ID, and the messages it streams or is polled for.
 
 use std::io;
 use std::time::{Duration, Instant};
@@ -14,6 +14,33 @@ use crate::wire::DecodeError;
 /// How long an answer, or a streamed message, may take.
 pub(crate) const ANSWER_TIMEOUT: Duration = Duration::from_secs(3);
 const READ_SIZE: usize = 256;
+/// `@@Ha` and `@@Hn` once a second, as streamed: each is new once a second.
+const POLL_EVERY: Duration = Duration::from_secs(1);
+/// `@@Ha`'s and `@@Hn`'s rate 0: output once (M12+ guide, pp. 157, 167),
+/// and from then on only when asked (p. 32, table 3.7).  Never sent to an
+/// SSR-M8, whose stream the CNS clock may use.
+const POLL_ONCE: u8 = 0;
+/// In `@@Cj`'s model line, the receivers with `@@Sm` (CNS manual, p. 73).
+const SSR_M8_MODEL: &str = "SSR-M8";
+const MODEL_LINE: &str = "MODEL";
+
+/// What the receiver does, by its `@@Cj`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kind {
+    /// An SSR-M8: in the CNS clock it streams `@@Ha` and `@@Hn`, and saves
+    /// its settings with `@@Sm`.
+    SsrM8,
+    /// Any other, such as the M12+: its messages are polled, and it has no
+    /// `@@Sm`; settings last while it has backup power (M12+ guide, p. 13).
+    Other,
+}
+
+impl Kind {
+    fn of(identity: &str) -> Self {
+        let model = identity.lines().find(|line| line.starts_with(MODEL_LINE)).unwrap_or_default();
+        if model.contains(SSR_M8_MODEL) { Self::SsrM8 } else { Self::Other }
+    }
+}
 
 /// The receiver's serial port.
 pub(crate) trait Port {
@@ -62,16 +89,30 @@ pub(crate) struct Receiver<P> {
     deframer: Deframer<MAX_FRAME, Lengths>,
     events: Events,
     timeout: Duration,
+    /// From `@@Cj`, once asked.
+    kind: Option<Kind>,
+    last_poll: Option<Instant>,
+    poll_every: Duration,
 }
 
 impl<P: Port> Receiver<P> {
     pub(crate) fn new(port: P, events: Events) -> Self {
-        Self { port, deframer: Deframer::new(m12::frame_length), events, timeout: ANSWER_TIMEOUT }
+        Self {
+            port,
+            deframer: Deframer::new(m12::frame_length),
+            events,
+            timeout: ANSWER_TIMEOUT,
+            kind: None,
+            last_poll: None,
+            poll_every: POLL_EVERY,
+        }
     }
 
+    /// A shorter timeout, and polls as fast as answered.
     #[cfg(test)]
     pub(crate) fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        self.poll_every = Duration::ZERO;
         self
     }
 
@@ -149,33 +190,64 @@ impl<P: Port> Receiver<P> {
         Ok(saved)
     }
 
+    /// The next second's `@@Ha`, streamed or polled.
     pub(crate) fn status(&mut self) -> Result<PositionStatus, ReceiverError> {
-        Ok(PositionStatus::decode(&self.next(HA, self.timeout)?)?)
+        let ha = match self.kind()? {
+            Kind::SsrM8 => self.next(HA, self.timeout)?,
+            Kind::Other => self.poll_status()?,
+        };
+        Ok(PositionStatus::decode(&ha)?)
     }
 
-    /// One second's `@@Ha` and `@@Hn`, which the receiver streams.
+    /// One second's `@@Ha` and `@@Hn`, streamed or polled.
     pub(crate) fn status_and_traim(&mut self) -> Result<(PositionStatus, TraimStatus), ReceiverError> {
-        let [ha, hn] = self.next_each([HA, HN], self.timeout)?;
+        let [ha, hn] = match self.kind()? {
+            Kind::SsrM8 => self.next_each([HA, HN], self.timeout)?,
+            Kind::Other => [self.poll_status()?, self.transact(HN, &[POLL_ONCE])?],
+        };
         Ok((PositionStatus::decode(&ha)?, TraimStatus::decode(&hn)?))
+    }
+
+    /// `@@Ha` polled, no sooner than a second after the last.
+    fn poll_status(&mut self) -> Result<Vec<u8>, ReceiverError> {
+        if let Some(last) = self.last_poll {
+            std::thread::sleep((last + self.poll_every).saturating_duration_since(Instant::now()));
+        }
+        self.last_poll = Some(Instant::now());
+        self.transact(HA, &[POLL_ONCE])
     }
 
     pub(crate) fn identity(&mut self) -> Result<String, ReceiverError> {
         Ok(m12::receiver_id(&self.transact(CJ, &[])?))
+    }
+
+    pub(crate) fn kind(&mut self) -> Result<Kind, ReceiverError> {
+        if let Some(kind) = self.kind {
+            return Ok(kind);
+        }
+        let kind = Kind::of(&self.identity()?);
+        self.kind = Some(kind);
+        Ok(kind)
     }
 }
 
 #[cfg(test)]
 pub(crate) mod fake {
     //! A scripted receiver: answers queries from its settings, applies
-    //! commands, saves, and streams `@@Ha` and `@@Hn`.
+    //! commands, and, as an SSR-M8, saves and streams `@@Ha` and `@@Hn`;
+    //! as an M12+, answers polls for them and ignores `@@Sm`.
 
     use std::collections::HashMap;
 
-    use super::{CJ, HA, HN, MAX_FRAME, MessageId, Port, SAVE_ALL, SM, encode, io};
+    use super::{CJ, HA, HN, MAX_FRAME, MessageId, POLL_ONCE, Port, SAVE_ALL, SM, encode, io};
     use crate::m12::{AS, GD, HoldPosition, Position, QUERY_BYTE, Setting, tests::ha_data};
 
     const HELD: u16 = 0x8020;
     const NAVIGATING: u16 = 0xE080;
+    const SSR_M8_IDENTITY: &str = "COPYRIGHT 2021\r\nMODEL #    SSR-M8F+ X\r\n";
+    const M12_IDENTITY: &str = "COPYRIGHT 1991-2004 MOTOROLA INC.\r\nMODEL #    P273T12T17\r\n";
+    /// `@@Cj`'s data, less its frame.
+    const CJ_DATA: usize = MAX_FRAME - 7;
 
     pub(crate) struct FakePort {
         pub(crate) values: HashMap<MessageId, Vec<u8>>,
@@ -183,12 +255,39 @@ pub(crate) mod fake {
         pub(crate) held: Position,
         pub(crate) commands: Vec<MessageId>,
         pub(crate) saved: bool,
+        /// An M12+: polled, no `@@Sm`.
+        polled: bool,
         pending: Vec<u8>,
     }
 
     impl FakePort {
+        /// An SSR-M8.
         pub(crate) fn new(values: HashMap<MessageId, Vec<u8>>, holding: bool, held: Position) -> Self {
-            Self { values, holding, held, commands: Vec::new(), saved: false, pending: Vec::new() }
+            Self {
+                values,
+                holding,
+                held,
+                commands: Vec::new(),
+                saved: false,
+                polled: false,
+                pending: Vec::new(),
+            }
+        }
+
+        pub(crate) fn m12(values: HashMap<MessageId, Vec<u8>>, holding: bool, held: Position) -> Self {
+            Self { polled: true, ..Self::new(values, holding, held) }
+        }
+
+        fn push_status(&mut self) {
+            let status = if self.holding { HELD } else { NAVIGATING };
+            let held = self.held;
+            self.push(HA, &ha_data(status, held));
+        }
+
+        fn push_traim(&mut self) {
+            let mut hn = vec![1, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0];
+            hn.extend([0; 60]);
+            self.push(HN, &hn);
         }
 
         fn push(&mut self, id: MessageId, data: &[u8]) {
@@ -200,13 +299,9 @@ pub(crate) mod fake {
 
     impl Port for FakePort {
         fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-            if self.pending.is_empty() {
-                let status = if self.holding { HELD } else { NAVIGATING };
-                let held = self.held;
-                self.push(HA, &ha_data(status, held));
-                let mut hn = vec![1, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0];
-                hn.extend([0; 60]);
-                self.push(HN, &hn);
+            if self.pending.is_empty() && !self.polled {
+                self.push_status();
+                self.push_traim();
             }
             let count = buffer.len().min(self.pending.len());
             buffer[..count].copy_from_slice(&self.pending[..count]);
@@ -219,11 +314,20 @@ pub(crate) mod fake {
             let body = &data[4..data.len() - 3];
             let query = !body.is_empty() && body.iter().all(|&b| b == QUERY_BYTE);
             if id == SM {
-                self.saved = body == [SAVE_ALL];
                 self.commands.push(id);
-                self.push(id, &[u8::from(self.saved)]);
+                if !self.polled {
+                    self.saved = body == [SAVE_ALL];
+                    self.push(id, &[u8::from(self.saved)]);
+                }
             } else if id == CJ {
-                self.push(id, &[b'X'; MAX_FRAME - 7]);
+                let identity = if self.polled { M12_IDENTITY } else { SSR_M8_IDENTITY };
+                let mut data = identity.as_bytes().to_vec();
+                data.resize(CJ_DATA, b' ');
+                self.push(id, &data);
+            } else if self.polled && body == [POLL_ONCE] && id == HA {
+                self.push_status();
+            } else if self.polled && body == [POLL_ONCE] && id == HN {
+                self.push_traim();
             } else {
                 if !query {
                     self.commands.push(id);
@@ -245,5 +349,21 @@ pub(crate) mod fake {
             self.pending.clear();
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Kind;
+
+    #[test]
+    fn the_kind_is_the_model_line() {
+        let ssr = "COPYRIGHT 2021 Synergy Sys. LLC\nMODEL #    SSR-M8F+ X\nSERIAL #   1";
+        let m12 = "COPYRIGHT 1991-2004 MOTOROLA INC.\nMODEL #    P273T12T17";
+        let named_elsewhere = "SSR-M8 COMPATIBLE\nMODEL #    P273T12T17";
+        assert_eq!(Kind::of(ssr), Kind::SsrM8);
+        assert_eq!(Kind::of(m12), Kind::Other);
+        assert_eq!(Kind::of(named_elsewhere), Kind::Other);
+        assert_eq!(Kind::of(""), Kind::Other);
     }
 }
