@@ -14,7 +14,8 @@ use crate::m12::{
     PositionControl, PositionStatus, PulseControl, PulseOffset, Setting, TimeMode, Traim, TraimAlarmLimit,
     TraimSolution, TraimStatus,
 };
-use crate::receiver::{Kind, Port, Receiver};
+use crate::receiver::{Kind, Port, Receiver, ReceiverError};
+use crate::wire::DecodeError;
 
 /// How long position hold may take to show in `@@Ha` after `@@Gd` 1.
 const HOLD_TIMEOUT: Duration = Duration::from_secs(30);
@@ -49,11 +50,18 @@ fn frame_hex(id: smartclock_gps::oncore::MessageId, data: &[u8]) -> String {
 
 /// Checks one setting; returns 1 if it differs and was not set.
 fn one<S: Setting, P: Port>(receiver: &mut Receiver<P>, wanted: S, apply: Apply) -> Result<usize> {
-    let current = receiver.query::<S>()?;
-    if current == wanted {
-        println!("{} {}: {current} ok", S::ID, S::MEANING);
-        return Ok(0);
-    }
+    // A value the guide does not define is shown raw and set like any other.
+    let current = match receiver.query::<S>() {
+        Ok(current) if current == wanted => {
+            println!("{} {}: {current} ok", S::ID, S::MEANING);
+            return Ok(0);
+        }
+        Ok(current) => current.to_string(),
+        Err(ReceiverError::Decode(DecodeError::Value { value, .. })) => {
+            format!("{value} (not a defined value)")
+        }
+        Err(error) => return Err(error.into()),
+    };
     println!("{} {}: {current} DIFFERS, want {wanted}", S::ID, S::MEANING);
     match apply {
         Apply::Report => Ok(1),
@@ -487,6 +495,10 @@ mod tests {
         InternalDelay::new(SERIAL, None).expect("in the table")
     }
 
+    /// `@@Gf` 29685, as one M12+ reads after a cold start: above the
+    /// guide's 10,000 (p. 151).
+    const UNDEFINED_ALARM_LIMIT: [u8; 2] = [0x73, 0xF5];
+
     fn settings() -> Settings {
         let text = r#"
             pulse_offset_ns = 999999000
@@ -609,6 +621,19 @@ mod tests {
         assert!(set(&mut r, &w, true, false).expect("runs"));
         assert_eq!(r.port().commands, [AY, GF, SM]);
         assert!(r.port().saved);
+    }
+
+    #[test]
+    fn set_overwrites_a_value_the_guide_does_not_define() {
+        let w = wanted();
+        let mut v = values(&w);
+        v.insert(GF, UNDEFINED_ALARM_LIMIT.to_vec());
+        let mut r = receiver(v.clone(), true);
+        assert!(!check(&mut r, &w, None).expect("runs"));
+        assert!(r.port().commands.is_empty());
+        assert!(set(&mut r, &w, true, false).expect("runs"));
+        assert_eq!(r.port().commands, [GF, SM]);
+        assert!(check(&mut r, &w, None).expect("runs"));
     }
 
     #[test]
