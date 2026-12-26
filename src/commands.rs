@@ -117,7 +117,7 @@ pub(crate) fn check<P: Port>(
     let mut position_ok = true;
     if let Some(position) = position {
         let hold = receiver.query::<HoldPosition>()?.0;
-        position_ok = hold == position;
+        position_ok = hold.near(&position);
         println!(
             "@@As position-hold position: {}",
             if position_ok { "as configured" } else { "DIFFERS from the config" }
@@ -268,7 +268,7 @@ pub(crate) fn position_set<P: Port>(
     let off = receiver.set(&PositionControl::Navigate3d)?;
     ensure!(off == PositionControl::Navigate3d, "@@Gd 0 answered {off}");
     let answer = receiver.set(&HoldPosition(position))?;
-    ensure!(answer == HoldPosition(position), "@@As answered a different position");
+    ensure!(answer.0.near(&position), "@@As answered a different position");
     let on = receiver.set(&PositionControl::Hold)?;
     ensure!(on == PositionControl::Hold, "@@Gd 1 answered {on}");
     let status = await_hold(receiver, HOLD_TIMEOUT)?;
@@ -475,7 +475,7 @@ mod tests {
 
     use super::{
         Duration, InternalDelay, Position, Receiver, Settings, SettingsTable, Wanted, check, dump,
-        position_set, save, set, status, watch,
+        position_set, position_show, save, set, status, watch,
     };
     use crate::events::Events;
     use crate::m12::{AG, AQ, AS, AW, AY, AZ, CF, GB, GC, GD, GE, GF, SM};
@@ -572,6 +572,20 @@ mod tests {
         let mut ssr = receiver(v, true);
         assert!(set(&mut ssr, &w, true, true).is_err());
         assert!(ssr.port().commands.is_empty());
+    }
+
+    #[test]
+    fn an_m12_holds_its_as_rounded_and_reads_it_back() {
+        let w = wanted();
+        assert!(check(&mut m12(values(&w), true), &w, Some(HELD)).expect("runs"));
+        let elsewhere = Position { height: Centimeters(0), ..HELD };
+        assert!(!check(&mut m12(values(&w), true), &w, Some(elsewhere)).expect("runs"));
+        assert!(!check(&mut m12(values(&w), false), &w, Some(HELD)).expect("runs"));
+        assert!(position_show(&mut m12(values(&w), true), Some(HELD)).is_ok());
+        let target = Position { height: Centimeters(HELD.height.0 + 1), ..HELD };
+        let mut r = m12(values(&w), false);
+        assert!(position_set(&mut r, target, true).expect("runs"));
+        assert!(check(&mut r, &w, Some(target)).expect("runs"));
     }
 
     #[test]

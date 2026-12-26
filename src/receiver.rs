@@ -253,6 +253,9 @@ pub(crate) mod fake {
     use crate::m12::{AS, GD, HoldPosition, Position, QUERY_BYTE, Setting, tests::ha_data};
 
     const HELD: u16 = 0x8020;
+    /// An M12+ in hold: mode 100, no position lock.
+    const M12_HELD: u16 = 0x8400;
+
     const NAVIGATING: u16 = 0xE080;
     const SSR_M8_IDENTITY: &str = "COPYRIGHT 2021\r\nMODEL #    SSR-M8F+ X\r\n";
     const M12_IDENTITY: &str = "COPYRIGHT 1991-2004 MOTOROLA INC.\r\nMODEL #    P273T12T17\r\n";
@@ -289,7 +292,11 @@ pub(crate) mod fake {
         }
 
         fn push_status(&mut self) {
-            let status = if self.holding { HELD } else { NAVIGATING };
+            let status = match (self.holding, self.polled) {
+                (true, true) => M12_HELD,
+                (true, false) => HELD,
+                (false, _) => NAVIGATING,
+            };
             let held = self.held;
             self.push(HA, &ha_data(status, held));
         }
@@ -322,7 +329,8 @@ pub(crate) mod fake {
         fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
             let id = MessageId::new([data[2], data[3]]);
             let body = &data[4..data.len() - 3];
-            let query = !body.is_empty() && body.iter().all(|&b| b == QUERY_BYTE);
+            let query = !body.is_empty() && body.iter().all(|&b| b == QUERY_BYTE)
+                || id == AS && body == HoldPosition::query();
             if id == SM {
                 self.commands.push(id);
                 if !self.polled {
@@ -341,6 +349,9 @@ pub(crate) mod fake {
                 self.push_status();
             } else if self.polled && body == [POLL_ONCE] && id == HN {
                 self.push_traim();
+            } else if self.polled && query && id == AS {
+                let held = self.held;
+                self.push(id, &HoldPosition(held).encode());
             } else {
                 if !query {
                     self.commands.push(id);
@@ -349,6 +360,13 @@ pub(crate) mod fake {
                     }
                     if id == AS {
                         self.held = HoldPosition::decode(body).expect("good @@As").0;
+                        if self.polled {
+                            // An M12+ answers with the height a centimeter off.
+                            let mut answer = self.held;
+                            answer.height.0 += 1;
+                            self.push(id, &HoldPosition(answer).encode());
+                            return Ok(());
+                        }
                     }
                     self.values.insert(id, body.to_vec());
                 }
