@@ -22,6 +22,61 @@ In `motorola/`.
                              messages, which the SSR-M8F+ speaks.
                              SHA-256 385b402fc64037aee4314ca72697dbe114f9270f4eea293563326f3f225abc41.
 
+  m12-oncore-users-guide-supplement.pdf
+                             "M12 Oncore User's Guide Supplement",
+                             Motorola GPS Products, revision 1.0, 25
+                             January 2000.  The M12's messages;
+                             Position-Hold Position (@@As), pp. 23-25.
+                             SHA-256 83000f1e95600d335e5cc15229f53ce7f493ac4e158100e0a9761ba2411d323d.
+
+  oncore-users-guide-trm0001-r7.0.pdf
+                             "Oncore User's Guide", Motorola, TRM0001,
+                             revision 7.0, May 1996, a scan.  The VP
+                             Oncore.
+                             SHA-256 5ec5347b8c0e6fafc2c6643c8cefe16e8d272f1e7f85f7480697826ad63f7c9c.
+
+  vp-oncore-command-reference.pdf
+                             "VP Oncore Command Reference", Synergy
+                             Systems, LLC, 2 October 2001, checked
+                             against TRM0001 revision 7.0.
+                             SHA-256 11158c0d0f1a2f37f160d69748e875f4e496b4e245405a949dcfcf1b1fefc102.
+
+  oncore-users-guide-trm0003/
+                             "Oncore User's Guide", Motorola, TRM0003,
+                             revision 3.2, June 1998: the GT and UT
+                             Oncore.  One file per chapter, as split
+                             by its source; I/O commands in ch6.pdf.
+                             SHA-256:
+                             manual-toc.pdf b770486fc1362f5b19263c29d41590ed0dd31984738c11bf1acb37f563aa9bbb
+                             ch1.pdf f6ff044b6b1ce0892553f79d5cff66493a2ac98ed6cd15899d64cdda7568b585
+                             ch2.pdf 6e5fff0da2f45e0dc6b275f8282ae98953710e7f173b3428fec2fd103a3809f3
+                             ch3.pdf 88e773e7a6ef78a8fdee5ee8bf3a325ab71d14a3585466151f3a399aa526526c
+                             ch4.pdf ad60c86ca49a43335595d4fdf564f82382f8212a16f9946c0a405480771c8dc9
+                             ch5.pdf 4278a74035c6fca8a33c44e9331bd55b83aa0995364b89464479b3dbc3b4c493
+                             ch6.pdf 8da2d21758deb71a7cfd7ec835e5d0504d7cb9a20ae8205c3dd04dc212594dba
+                             ch7.pdf 367e69b7d0ffe1a1c4584c24d57b4d420ca8a31c29cb81b5920d29bae5e168ea
+
+  basic-oncore-engineering-notes.pdf
+                             "Basic Oncore Engineering Notes",
+                             Motorola, revision .02, 23 May 1995.
+                             SHA-256 81c5458f472ac22f685797aeb9b1f79723b5c8aa2071acb3badd88481e99495b.
+
+  ut-plus-oncore-engineering-note.pdf
+                             "Oncore Engineering Note: UT Plus Oncore",
+                             Motorola, revision 1.0, 24 March 2000.
+                             SHA-256 d531af0bc23a28555f667c317556ffb11174fbd15507fe416cac181bc6d752ab.
+
+i-Lotus
+-------
+
+In `ilotus/`.
+
+  m12m-users-guide.pdf       "M12M GPS Receiver User's Guide",
+                             i-Lotus Corporation Pte. Ltd., revision
+                             D, 12 May 2008.  The M12M, the M12+'s
+                             successor.
+                             SHA-256 044cf6535696044d1d931219d61edd1745e6c954ddd8ce5a9e3470613186f46e.
+
 CNS Systems
 -----------
 
