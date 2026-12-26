@@ -92,7 +92,7 @@ ellipsoid (`@@As` type 0).
 ## The receiver
 
 - `@@Gd` reads 0 even while it holds: the hold is read from `@@Ha`'s
-  receiver status (mode 100 and position lock).
+  receiver status (mode 100).
 - Its settings survive a power cycle; position hold does only once
   saved with `@@Sm` 1.
 - It holds about 0.25 m from its `@@As`.
@@ -123,9 +123,14 @@ any other, such as the M12+, as polled with no `@@Sm`:
 Seen on one M12+ timing receiver in a Rev E clock (`@@Cj`: SFTW P/N
 61-G10268A, APR 28 2004, MODEL P273T12T17):
 nothing streamed; `@@Gf` read 29685, outside the guide's 3 to 10,000;
-the `@@Ha` date was 1024 weeks early (a GPS week rollover); `@@As` was
-never taken, with a 3-D fix and `@@Gd` 0 or without, so `@@Gd` 1 held
-at the old position and lost the fix: hold only by `survey`.
+the `@@Ha` date was 1024 weeks early (a GPS week rollover); `@@As`
+answered a set with its position, the height 1 cm off, and held it with
+`@@Gd` 1; in hold, mode 100 with no position lock.  The guide's `@@As`
+query, 13 bytes of 0xFF (p. 95), is -1 mas, -1 mas, -1 cm: it took that
+as a position, held near 0, 0, 0 and lost every satellite.  So `@@As`
+is queried as the M12 Oncore supplement has it (p. 24), each coordinate
+0x7FFFFFFF, out of range; that answered the held position.  After the
+wrong hold it tracked again only once `@@Ga` gave it its position.
 
 The M12+ codecs here move to smartclock-gps-m12, a crate beside
 smartclock-gps, once it is released.

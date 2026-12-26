@@ -416,6 +416,14 @@ impl Position {
         })
     }
 
+    /// Within the receiver's rounding of `other`: an M12+ answers `@@As`
+    /// with the height a centimeter off.
+    pub(crate) fn near(&self, other: &Self) -> bool {
+        (self.latitude.0 - other.latitude.0).abs() <= ROUNDING_MAS
+            && (self.longitude.0 - other.longitude.0).abs() <= ROUNDING_MAS
+            && (self.height.0 - other.height.0).abs() <= ROUNDING_CM
+    }
+
     /// Whether every coordinate is within the receiver's ranges (p. 94).
     pub(crate) fn in_range(&self) -> bool {
         self.latitude.0.abs() <= LATITUDE_MAX_MAS
@@ -423,6 +431,14 @@ impl Position {
             && HEIGHT_RANGE_CM.contains(&self.height.0)
     }
 }
+
+/// A coordinate beyond every range: `@@As` queried, not set.
+const OUT_OF_RANGE: i32 = i32::MAX;
+
+/// The most a position answered or held differs from the one sent, by
+/// rounding.
+const ROUNDING_MAS: i32 = 1;
+const ROUNDING_CM: i32 = 1;
 
 /// `@@As`, the position-hold position, GPS height (p. 94).  Taken only
 /// while position hold is off.
@@ -436,6 +452,15 @@ impl Setting for HoldPosition {
     const ID: MessageId = AS;
     const WIDTH: usize = 13;
     const MEANING: &'static str = "position-hold position";
+
+    /// Every coordinate [`OUT_OF_RANGE`], as the M12 Oncore supplement has
+    /// it (p. 24): the M12+ guide's all-[`QUERY_BYTE`] (p. 95) is -1 mas,
+    /// -1 mas, -1 cm, in range, and an M12+ takes it as a position.
+    fn query() -> Vec<u8> {
+        let mut writer = Writer::default();
+        writer.i32(OUT_OF_RANGE).i32(OUT_OF_RANGE).i32(OUT_OF_RANGE).u8(QUERY_BYTE);
+        writer.into_bytes()
+    }
 
     fn write(&self, writer: &mut Writer) {
         self.0.write(writer);
@@ -539,9 +564,10 @@ impl ReceiverStatus {
         }
     }
 
-    /// In position hold with position lock.
+    /// In position hold (mode 100).  Position lock (bit 5) is the
+    /// positioning receivers' `@@AS` (p. 96), not part of the hold.
     pub(crate) fn holding(self) -> bool {
-        self.mode() == FixMode::Hold && self.position_lock()
+        self.mode() == FixMode::Hold
     }
 }
 
@@ -895,9 +921,11 @@ pub(crate) mod tests {
             frame(GF, &TraimAlarmLimit::query()),
             [0x40, 0x40, 0x47, 0x66, 0xFF, 0xFF, 0x21, 0x0D, 0x0A]
         );
+        // M12 Oncore supplement p. 24's query, checksum worked out.
+        let coordinate = [0x7F, 0xFF, 0xFF, 0xFF];
         let mut hold = vec![0x40, 0x40, 0x41, 0x73];
-        hold.extend([0xFF; 13]);
-        hold.extend([0xCD, 0x0D, 0x0A]);
+        (0..3).for_each(|_| hold.extend(coordinate));
+        hold.extend([0xFF, 0x4D, 0x0D, 0x0A]);
         assert_eq!(frame(AS, &HoldPosition::query()), hold);
     }
 
