@@ -22,6 +22,11 @@ const POLL_EVERY: Duration = Duration::from_secs(1);
 /// and from then on only when asked (p. 32, table 3.7).  Never sent to an
 /// SSR-M8, whose stream the CNS clock may use.
 const POLL_ONCE: u8 = 0;
+/// The streams `set --reset` restores after `@@Cf`, each with a one-byte
+/// rate (M12+ guide, pp. 157, 167).
+pub(crate) const RESTORABLE: [MessageId; 2] = [HA, HN];
+/// `@@Ha`'s and `@@Hn`'s rate 1: once a second (pp. 157, 167).
+const EVERY_SECOND: u8 = 1;
 /// In `@@Cj`'s model line, the receivers with `@@Sm` (CNS manual, p. 73).
 const SSR_M8_MODEL: &str = "SSR-M8";
 const MODEL_LINE: &str = "MODEL";
@@ -200,6 +205,36 @@ impl<P: Port> Receiver<P> {
         self.events.record(&format!("{CF} set to defaults")).map_err(ReceiverError::Events)
     }
 
+    /// The messages it streams unasked, each once, as first seen within
+    /// an answer's timeout.
+    pub(crate) fn streaming(&mut self) -> Result<Vec<MessageId>, ReceiverError> {
+        self.port.discard_input()?;
+        self.deframer.reset();
+        let deadline = Instant::now() + self.timeout;
+        let mut seen = Vec::new();
+        let mut buffer = [0; READ_SIZE];
+        while Instant::now() < deadline {
+            let count = self.port.read(&mut buffer)?;
+            let mut chunk = &buffer[..count];
+            while !chunk.is_empty() {
+                let (taken, frame) = self.deframer.feed(chunk);
+                chunk = &chunk[taken..];
+                if let Some(Ok(frame)) = frame
+                    && !seen.contains(&frame.id())
+                {
+                    seen.push(frame.id());
+                }
+            }
+        }
+        Ok(seen)
+    }
+
+    /// `id` streamed once a second again.
+    pub(crate) fn stream(&mut self, id: MessageId) -> Result<(), ReceiverError> {
+        self.transact(id, &[EVERY_SECOND])?;
+        self.events.record(&format!("{id} once a second")).map_err(ReceiverError::Events)
+    }
+
     /// The next second's `@@Ha`, streamed or polled.
     pub(crate) fn status(&mut self) -> Result<PositionStatus, ReceiverError> {
         let ha = match self.kind()? {
@@ -270,6 +305,8 @@ pub(crate) mod fake {
         pub(crate) saved: bool,
         /// An M12+: polled, no `@@Sm`.
         polled: bool,
+        /// Streaming `@@Ha` and `@@Hn`: an SSR-M8's, until `@@Cf`.
+        streams: bool,
         pending: Vec<u8>,
     }
 
@@ -283,12 +320,13 @@ pub(crate) mod fake {
                 commands: Vec::new(),
                 saved: false,
                 polled: false,
+                streams: true,
                 pending: Vec::new(),
             }
         }
 
         pub(crate) fn m12(values: HashMap<MessageId, Vec<u8>>, holding: bool, held: Position) -> Self {
-            Self { polled: true, ..Self::new(values, holding, held) }
+            Self { polled: true, streams: false, ..Self::new(values, holding, held) }
         }
 
         fn push_status(&mut self) {
@@ -316,7 +354,7 @@ pub(crate) mod fake {
 
     impl Port for FakePort {
         fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-            if self.pending.is_empty() && !self.polled {
+            if self.pending.is_empty() && self.streams {
                 self.push_status();
                 self.push_traim();
             }
@@ -339,7 +377,12 @@ pub(crate) mod fake {
                 }
             } else if id == CF {
                 self.commands.push(id);
+                self.streams = false;
+                self.holding = false;
                 self.push(id, &[]);
+            } else if !self.polled && body == [1] && (id == HA || id == HN) {
+                self.commands.push(id);
+                self.streams = true;
             } else if id == CJ {
                 let identity = if self.polled { M12_IDENTITY } else { SSR_M8_IDENTITY };
                 let mut data = identity.as_bytes().to_vec();
