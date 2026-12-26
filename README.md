@@ -72,7 +72,7 @@ without a config.
 | Command | Does |
 | ------- | ---- |
 | `check` | each setting against the config, `@@Ha`'s hold, and `@@As` against `[position]` if given; exit 1 on a difference |
-| `set [--reset] [--yes]` | the commands for each setting that differs; `--yes` sends them, checks each answer and saves (`@@Sm` 1); `--reset` first sends `@@Cf` and `@@Gb` (not on an SSR-M8) |
+| `set [--reset] [--yes]` | the commands for each setting that differs, or reads a value the guide does not define; `--yes` sends them, checks each answer and saves (`@@Sm` 1); `--reset` first sends `@@Cf` and `@@Gb` (not on an SSR-M8) |
 | `dump` | the receiver's settings as `[settings]`; needs the config to split `@@Az` |
 | `save [--yes]` | `@@Sm` 1; exit 1 on a receiver without it |
 | `position show` | distances between `@@As`, the held position and `[position]` |
