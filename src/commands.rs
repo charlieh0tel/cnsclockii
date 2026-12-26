@@ -14,7 +14,7 @@ use crate::m12::{
     PositionControl, PositionStatus, PulseControl, PulseOffset, Setting, TimeMode, Traim, TraimAlarmLimit,
     TraimSolution, TraimStatus,
 };
-use crate::receiver::{Kind, Port, Receiver, ReceiverError};
+use crate::receiver::{Kind, Port, RESTORABLE, Receiver, ReceiverError};
 use crate::wire::DecodeError;
 
 /// How long position hold may take to show in `@@Ha` after `@@Gd` 1.
@@ -147,26 +147,46 @@ fn host_time() -> Result<CombinedTime> {
 
 /// `set --reset`: `@@Cf`, then `@@Gb` with the host's UTC, which the
 /// receiver takes as it tracks nothing yet: from that date it counts GPS
-/// weeks, past a 1024-week rollover its firmware may not know.
+/// weeks, past a 1024-week rollover its firmware may not know.  `@@Cf`
+/// sets every message to polled and, on an SSR-M8, clears what `@@Sm`
+/// saved (CNS manual, p. 141), so what an SSR-M8 streamed is streamed
+/// again; any other receiver is polled, and its streams stop.
 fn reset<P: Port>(receiver: &mut Receiver<P>, send: bool) -> Result<()> {
+    let streams = match receiver.kind()? {
+        Kind::SsrM8 => receiver.streaming()?,
+        Kind::Other => Vec::new(),
+    };
+    let unknown: Vec<String> =
+        streams.iter().filter(|id| !RESTORABLE.contains(id)).map(ToString::to_string).collect();
     ensure!(
-        receiver.kind()? == Kind::Other,
-        "--reset is refused on an SSR-M8: @@Cf would set the messages it streams to polled"
+        unknown.is_empty(),
+        "--reset: it streams {}, which cns cannot stream again; nothing sent",
+        unknown.join(", ")
     );
+    let restored: Vec<String> = streams.iter().map(ToString::to_string).collect();
     if !send {
         println!(
-            "would send @@Cf (defaults; almanac, ephemeris, time and date cleared), @@Gb (the host's UTC), then every setting"
+            "would send @@Cf (defaults; almanac, ephemeris, time and date cleared; hold off), @@Gb (the host's UTC), {}then every setting",
+            if restored.is_empty() {
+                String::new()
+            } else {
+                format!("{} once a second, ", restored.join(" and "))
+            }
         );
         return Ok(());
     }
     receiver.reset()?;
-    println!("@@Cf set to defaults: done");
+    println!("@@Cf set to defaults: done; position hold is off until `position set`");
     let time = host_time()?;
     let answer = receiver.set(&time)?;
     if answer == time {
         println!("{} {}: {answer}", CombinedTime::ID, CombinedTime::MEANING);
     } else {
         println!("{} {}: answered {answer}, not {time}: NOT TAKEN", CombinedTime::ID, CombinedTime::MEANING);
+    }
+    for &id in &streams {
+        receiver.stream(id)?;
+        println!("{id}: streamed once a second again");
     }
     Ok(())
 }
@@ -478,7 +498,7 @@ mod tests {
         position_set, position_show, save, set, status, watch,
     };
     use crate::events::Events;
-    use crate::m12::{AG, AQ, AS, AW, AY, AZ, CF, GB, GC, GD, GE, GF, SM};
+    use crate::m12::{AG, AQ, AS, AW, AY, AZ, CF, GB, GC, GD, GE, GF, HA, HN, SM};
     use crate::m12::{HoldPosition, Setting};
     use crate::receiver::fake::FakePort;
 
@@ -560,7 +580,7 @@ mod tests {
     }
 
     #[test]
-    fn reset_sets_defaults_then_the_date_then_what_differs() {
+    fn reset_sets_defaults_the_date_the_streams_then_what_differs() {
         let w = wanted();
         let mut v = values(&w);
         v.insert(AY, vec![0, 0, 0, 0]);
@@ -570,8 +590,12 @@ mod tests {
         assert!(set(&mut r, &w, true, true).expect("runs"));
         assert_eq!(r.port().commands, [CF, GB, AY]);
         let mut ssr = receiver(v, true);
-        assert!(set(&mut ssr, &w, true, true).is_err());
+        assert!(set(&mut ssr, &w, false, true).expect("runs"));
         assert!(ssr.port().commands.is_empty());
+        assert!(set(&mut ssr, &w, true, true).expect("runs"));
+        assert_eq!(ssr.port().commands, [CF, GB, HA, HN, AY, SM]);
+        assert!(ssr.port().saved);
+        assert!(status(&mut ssr).is_ok(), "streams again");
     }
 
     #[test]
