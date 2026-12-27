@@ -3,7 +3,7 @@
 //! rear (CNS Clock II manual, 2024, p. 124, "Setting the Internal
 //! Receiver Delay").
 
-use smartclock_gps::units::Nanoseconds;
+use gps_types::units::Nanoseconds;
 
 /// A run of serial numbers sharing one board revision.
 #[derive(Debug, PartialEq, Eq)]

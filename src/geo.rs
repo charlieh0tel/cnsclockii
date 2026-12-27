@@ -1,8 +1,8 @@
 //! Positions in degrees and meters, as a person writes them, converted to
 //! the receiver's units, and distances between two positions.
 
+use gps_types::units::{Centimeters, MilliArcSeconds};
 use serde::{Deserialize, Serialize};
-use smartclock_gps::units::{Centimeters, MilliArcSeconds};
 use thiserror::Error;
 
 use crate::m12::Position;

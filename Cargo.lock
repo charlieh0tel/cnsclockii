@@ -122,10 +122,11 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "gps-types",
  "jiff",
+ "motorola-oncore",
  "serde",
  "serialport",
- "smartclock-gps",
  "thiserror",
  "toml",
 ]
@@ -157,6 +158,15 @@ name = "equivalent"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
+
+[[package]]
+name = "gps-types"
+version = "0.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1722eebcb71bc65e1c45d29d8d520dce4b96fe279fa4ba9850dd8ef7bbe1db1e"
+dependencies = [
+ "thiserror",
+]
 
 [[package]]
 name = "hashbrown"
@@ -270,6 +280,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "motorola-oncore"
+version = "0.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9c1e01e73772160c57670c265c1cd81eeeae239bdd188c5b16cac96fbe2b73c7"
+dependencies = [
+ "gps-types",
+ "thiserror",
+]
+
+[[package]]
 name = "nix"
 version = "0.26.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -380,14 +400,6 @@ dependencies = [
  "scopeguard",
  "unescaper",
  "windows-sys 0.52.0",
-]
-
-[[package]]
-name = "smartclock-gps"
-version = "1.10.9"
-source = "git+https://github.com/charlieh0tel/smartclock?tag=v1.10.9#a6339953ca9b6d2f8eb8ffd3668de95f69dc3ce1"
-dependencies = [
- "thiserror",
 ]
 
 [[package]]

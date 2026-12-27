@@ -7,14 +7,17 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
+use gps_types::units::{Degrees, HundredNanoseconds, Nanoseconds};
+use gps_types::values::TimeBase;
+use motorola_oncore::m12::setting::{
+    AtmosphericCorrectionSelect, CableDelay, MaskAngle, PulseControl, PulseOffset, TimeMode, TimeRaimAlarm,
+    TimeRaimSelect,
+};
+use motorola_oncore::values::{AtmosphericCorrection, PulseMode};
 use serde::{Deserialize, Serialize};
-use smartclock_gps::units::{Degrees, HundredNanoseconds, Nanoseconds};
 
 use crate::geo::Geodetic;
-use crate::m12::{
-    AtmosphericCorrection, CableDelay, MaskAngle, NANOSECONDS_PER_HUNDRED, PulseControl, PulseOffset,
-    TimeMode, Traim, TraimAlarmLimit,
-};
+use crate::m12::{NANOSECONDS_PER_HUNDRED, Show};
 use crate::revision::{Revision, by_serial};
 
 /// The config file, as written.
@@ -42,14 +45,81 @@ pub(crate) struct Settings {
     /// Left out, it is not removed: the 1PPS is timed at the antenna input.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) antenna_cable_delay_ns: Option<u32>,
-    pub(crate) time_mode: TimeMode,
+    pub(crate) time_mode: TimeModeName,
     pub(crate) mask_angle_deg: u8,
-    pub(crate) atmospheric_correction: AtmosphericCorrection,
-    pub(crate) pulse_control: PulseControl,
-    pub(crate) traim: Traim,
+    pub(crate) atmospheric_correction: AtmosphericCorrectionName,
+    pub(crate) pulse_control: PulseControlName,
+    pub(crate) traim: TraimName,
     /// A multiple of 100 ns, 300 to 1,000,000.
     pub(crate) traim_alarm_limit_ns: u32,
 }
+
+/// Declares a setting's values as the config names them, kebab-case, each
+/// with the setting it is.
+macro_rules! setting_names {
+    ($(#[$doc:meta])* $name:ident, $setting:ty, { $($variant:ident = [$($value:tt)+],)+ }) => {
+        $(#[$doc])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+        #[serde(rename_all = "kebab-case")]
+        pub(crate) enum $name {
+            $($variant,)+
+        }
+
+        impl From<$name> for $setting {
+            fn from(name: $name) -> Self {
+                match name {
+                    $($name::$variant => $($value)+,)+
+                }
+            }
+        }
+
+        impl From<$setting> for $name {
+            fn from(setting: $setting) -> Self {
+                match setting {
+                    $($($value)+ => Self::$variant,)+
+                }
+            }
+        }
+    };
+}
+
+setting_names!(
+    /// `@@Aw`.
+    TimeModeName, TimeMode, {
+        Gps = [TimeMode(TimeBase::Gps)],
+        Utc = [TimeMode(TimeBase::Utc)],
+    }
+);
+
+setting_names!(
+    /// `@@Aq`.
+    AtmosphericCorrectionName, AtmosphericCorrectionSelect, {
+        None = [AtmosphericCorrectionSelect(AtmosphericCorrection { ionospheric: false, tropospheric: false })],
+        Ionospheric =
+            [AtmosphericCorrectionSelect(AtmosphericCorrection { ionospheric: true, tropospheric: false })],
+        Tropospheric =
+            [AtmosphericCorrectionSelect(AtmosphericCorrection { ionospheric: false, tropospheric: true })],
+        Both = [AtmosphericCorrectionSelect(AtmosphericCorrection { ionospheric: true, tropospheric: true })],
+    }
+);
+
+setting_names!(
+    /// `@@Gc`.
+    PulseControlName, PulseControl, {
+        Off = [PulseControl(PulseMode::Off)],
+        Continuous = [PulseControl(PulseMode::Always)],
+        Tracking = [PulseControl(PulseMode::Tracking)],
+        Traim = [PulseControl(PulseMode::Confirmed)],
+    }
+);
+
+setting_names!(
+    /// `@@Ge`.
+    TraimName, TimeRaimSelect, {
+        Off = [TimeRaimSelect::Disabled],
+        On = [TimeRaimSelect::Enabled],
+    }
+);
 
 /// One CNS clock.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -131,7 +201,9 @@ impl CableDelays {
             .iter()
             .try_fold(internal.delay().0, |sum, delay| sum.checked_add(delay.0))
             .context("the cable delays overflow")?;
-        Ok(Self { internal, measurement, antenna, total: CableDelay(Nanoseconds(total)) })
+        let total = CableDelay::new(Nanoseconds(total))
+            .with_context(|| format!("@@Az {total} ns is above {} ns", CableDelay::MOST.0))?;
+        Ok(Self { internal, measurement, antenna, total })
     }
 
     /// The receiver's `@@Az` split as the config splits it: what is left
@@ -140,11 +212,13 @@ impl CableDelays {
     pub(crate) fn split(total: CableDelay, internal: InternalDelay, like: &Settings) -> Result<Self> {
         let measurement = Nanoseconds(like.measurement_cable_delay_ns);
         let antenna = total
-            .0
+            .get()
             .0
             .checked_sub(internal.delay().0)
             .and_then(|rest| rest.checked_sub(measurement.0))
-            .with_context(|| format!("@@Az {total} is less than the internal and measurement delays"))?;
+            .with_context(|| {
+                format!("@@Az {} is less than the internal and measurement delays", total.shown())
+            })?;
         let antenna = (like.antenna_cable_delay_ns.is_some() || antenna != 0).then_some(Nanoseconds(antenna));
         Self::new(internal, measurement, antenna)
     }
@@ -156,7 +230,7 @@ impl CableDelays {
 
 impl fmt::Display for CableDelays {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "@@Az {} = {} + measurement {} ns", self.total, self.internal, self.measurement.0)?;
+        write!(f, "@@Az {} = {} + measurement {} ns", self.total.shown(), self.internal, self.measurement.0)?;
         match self.antenna {
             Some(delay) => write!(f, " + antenna cable {} ns", delay.0),
             None => f.write_str("; antenna cable not removed: 1PPS at the antenna input"),
@@ -171,10 +245,10 @@ pub(crate) struct Wanted {
     pub(crate) cable_delays: CableDelays,
     pub(crate) time_mode: TimeMode,
     pub(crate) mask_angle: MaskAngle,
-    pub(crate) atmospheric_correction: AtmosphericCorrection,
+    pub(crate) atmospheric_correction: AtmosphericCorrectionSelect,
     pub(crate) pulse_control: PulseControl,
-    pub(crate) traim: Traim,
-    pub(crate) traim_alarm_limit: TraimAlarmLimit,
+    pub(crate) traim: TimeRaimSelect,
+    pub(crate) traim_alarm_limit: TimeRaimAlarm,
 }
 
 impl Clock {
@@ -245,35 +319,39 @@ impl Settings {
             "traim_alarm_limit_ns {} is not a multiple of 100",
             self.traim_alarm_limit_ns
         );
-        let hundreds = u16::try_from(self.traim_alarm_limit_ns / NANOSECONDS_PER_HUNDRED)
-            .context("traim_alarm_limit_ns out of range")?;
+        let traim_alarm_limit = u16::try_from(self.traim_alarm_limit_ns / NANOSECONDS_PER_HUNDRED)
+            .ok()
+            .and_then(|hundreds| TimeRaimAlarm::new(HundredNanoseconds(hundreds)))
+            .context("traim_alarm_limit_ns is outside 300 to 1,000,000")?;
         Ok(Wanted {
-            pulse_offset: PulseOffset(Nanoseconds(self.pulse_offset_ns)),
+            pulse_offset: PulseOffset::new(Nanoseconds(self.pulse_offset_ns))
+                .with_context(|| format!("pulse_offset_ns is above {}", PulseOffset::MOST.0))?,
             cable_delays: CableDelays::new(
                 internal,
                 Nanoseconds(self.measurement_cable_delay_ns),
                 self.antenna_cable_delay_ns.map(Nanoseconds),
             )?,
-            time_mode: self.time_mode,
-            mask_angle: MaskAngle(Degrees(self.mask_angle_deg)),
-            atmospheric_correction: self.atmospheric_correction,
-            pulse_control: self.pulse_control,
-            traim: self.traim,
-            traim_alarm_limit: TraimAlarmLimit(HundredNanoseconds(hundreds)),
+            time_mode: self.time_mode.into(),
+            mask_angle: MaskAngle::new(Degrees(self.mask_angle_deg))
+                .with_context(|| format!("mask_angle_deg is above {}", MaskAngle::MOST.0))?,
+            atmospheric_correction: self.atmospheric_correction.into(),
+            pulse_control: self.pulse_control.into(),
+            traim: self.traim.into(),
+            traim_alarm_limit,
         })
     }
 
     pub(crate) fn from_wanted(wanted: &Wanted) -> Self {
         Self {
-            pulse_offset_ns: wanted.pulse_offset.0.0,
+            pulse_offset_ns: wanted.pulse_offset.get().0,
             measurement_cable_delay_ns: wanted.cable_delays.measurement.0,
             antenna_cable_delay_ns: wanted.cable_delays.antenna.map(|delay| delay.0),
-            time_mode: wanted.time_mode,
-            mask_angle_deg: wanted.mask_angle.0.0,
-            atmospheric_correction: wanted.atmospheric_correction,
-            pulse_control: wanted.pulse_control,
-            traim: wanted.traim,
-            traim_alarm_limit_ns: u32::from(wanted.traim_alarm_limit.0.0) * NANOSECONDS_PER_HUNDRED,
+            time_mode: wanted.time_mode.into(),
+            mask_angle_deg: wanted.mask_angle.get().0,
+            atmospheric_correction: wanted.atmospheric_correction.into(),
+            pulse_control: wanted.pulse_control.into(),
+            traim: wanted.traim.into(),
+            traim_alarm_limit_ns: u32::from(wanted.traim_alarm_limit.get().0) * NANOSECONDS_PER_HUNDRED,
         }
     }
 }
@@ -299,9 +377,13 @@ mod tests {
     use std::path::Path;
 
     use super::{
-        AtmosphericCorrection, CableDelay, CableDelays, Config, HundredNanoseconds, InternalDelay,
-        Nanoseconds, PulseOffset, Settings, TraimAlarmLimit,
+        AtmosphericCorrection, AtmosphericCorrectionSelect, CableDelay, CableDelays, Config,
+        HundredNanoseconds, InternalDelay, Nanoseconds, PulseOffset, Settings, TimeRaimAlarm,
     };
+
+    fn cable_delay(ns: u32) -> CableDelay {
+        CableDelay::new(Nanoseconds(ns)).expect("in range")
+    }
 
     /// Rev M's first serial (manual, p. 124), 48 ns.
     const REV_M_SERIAL: u32 = 404_426;
@@ -313,6 +395,9 @@ mod tests {
     /// Rev E's first serial (manual, p. 124).
     const REV_E_SERIAL: u32 = 404_056;
     const REV_M_DEVICE: &str = "/dev/serial/by-id/m";
+    /// [`EXAMPLE`]'s `pulse_offset_ns` and `traim_alarm_limit_ns`.
+    const PULSE_OFFSET_NS: u32 = 999_999_000;
+    const ALARM_LIMIT_HUNDREDS: u16 = 5;
     const REV_E_DEVICE: &str = "/dev/serial/by-id/e";
 
     const EXAMPLE: &str = r#"
@@ -358,13 +443,14 @@ ellipsoid_height_m = 30.0
         let config: Config = toml::from_str(EXAMPLE).expect("parses");
         config.check().expect("valid");
         let wanted = config.wanted(&config.clocks[0]).expect("valid");
-        assert_eq!(wanted.pulse_offset, PulseOffset(Nanoseconds(999_999_000)));
-        assert_eq!(wanted.traim_alarm_limit, TraimAlarmLimit(HundredNanoseconds(5)));
-        assert_eq!(wanted.atmospheric_correction, AtmosphericCorrection::Both);
+        assert_eq!(Some(wanted.pulse_offset), PulseOffset::new(Nanoseconds(PULSE_OFFSET_NS)));
         assert_eq!(
-            wanted.cable_delays.total(),
-            CableDelay(Nanoseconds(REV_M_INTERNAL_NS + MEASUREMENT_NS + ANTENNA_NS))
+            Some(wanted.traim_alarm_limit),
+            TimeRaimAlarm::new(HundredNanoseconds(ALARM_LIMIT_HUNDREDS))
         );
+        let both = AtmosphericCorrection { ionospheric: true, tropospheric: true };
+        assert_eq!(wanted.atmospheric_correction, AtmosphericCorrectionSelect(both));
+        assert_eq!(wanted.cable_delays.total(), cable_delay(REV_M_INTERNAL_NS + MEASUREMENT_NS + ANTENNA_NS));
         assert!(config.position.is_some());
         assert_eq!(Settings::from_wanted(&wanted), config.settings);
     }
@@ -393,11 +479,27 @@ ellipsoid_height_m = 30.0
         assert!(config.check().is_err());
     }
 
+    /// Each one past its guide's range: `@@Ay` p. 101, `@@Ag` p. 75, `@@Gf`
+    /// p. 151, `@@Az` p. 103.
+    #[test]
+    fn rejects_settings_outside_the_guides_ranges() {
+        let outside = [
+            ("pulse_offset_ns = 999999000", "pulse_offset_ns = 1000000000"),
+            ("mask_angle_deg = 5", "mask_angle_deg = 90"),
+            ("traim_alarm_limit_ns = 500", "traim_alarm_limit_ns = 200"),
+            ("antenna_cable_delay_ns = 60", "antenna_cable_delay_ns = 999999"),
+        ];
+        for (inside, beyond) in outside {
+            let config: Config = toml::from_str(&EXAMPLE.replace(inside, beyond)).expect("parses");
+            assert!(config.check().is_err(), "{beyond}");
+        }
+    }
+
     #[test]
     fn the_antenna_and_measurement_cables_may_be_left_out() {
         let text = without_antenna().replace("measurement_cable_delay_ns = 5\n", "");
         let wanted = first_wanted(&text);
-        assert_eq!(wanted.cable_delays.total(), CableDelay(Nanoseconds(REV_M_INTERNAL_NS)));
+        assert_eq!(wanted.cable_delays.total(), cable_delay(REV_M_INTERNAL_NS));
         assert!(wanted.cable_delays.to_string().ends_with("1PPS at the antenna input"));
     }
 
@@ -421,14 +523,12 @@ ellipsoid_height_m = 30.0
     fn split_gives_the_rest_to_the_antenna_cable() {
         let internal = InternalDelay::new(REV_M_SERIAL, None).expect("in the table");
         let like: Config = toml::from_str(&without_antenna()).expect("parses");
-        let at_input = CableDelay(Nanoseconds(REV_M_INTERNAL_NS + MEASUREMENT_NS));
+        let at_input = cable_delay(REV_M_INTERNAL_NS + MEASUREMENT_NS);
         assert_eq!(CableDelays::split(at_input, internal, &like.settings).expect("splits").antenna, None);
-        let more = CableDelay(Nanoseconds(REV_M_INTERNAL_NS + MEASUREMENT_NS + ANTENNA_NS));
+        let more = cable_delay(REV_M_INTERNAL_NS + MEASUREMENT_NS + ANTENNA_NS);
         let split = CableDelays::split(more, internal, &like.settings).expect("splits");
         assert_eq!(split.antenna, Some(Nanoseconds(ANTENNA_NS)));
-        assert!(
-            CableDelays::split(CableDelay(Nanoseconds(MEASUREMENT_NS)), internal, &like.settings).is_err()
-        );
+        assert!(CableDelays::split(cable_delay(MEASUREMENT_NS), internal, &like.settings).is_err());
     }
 
     #[test]

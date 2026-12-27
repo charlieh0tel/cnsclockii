@@ -7,9 +7,10 @@
 - The protocol comes from `third_party/motorola/m12plus-users-guide.pdf`
   and `third_party/cns/cns-clock-ii-manual-2024.pdf`, cited by page.
   Keep `third_party/NOTICE` up to date.
-- Framing and units come from smartclock-gps
-  (github.com/charlieh0tel/smartclock); the M12+ codecs here move to
-  smartclock-gps-m12 once it is released.
+- The wire format (framing, message IDs, each message's encoding and
+  decoding) and units come from gps-wire's `motorola-oncore` and
+  `gps-types` (github.com/charlieh0tel/gps-wire).  `src/m12.rs` keeps
+  only what cns makes of them: display, the withheld position, hold.
 
 ## Hardware
 
