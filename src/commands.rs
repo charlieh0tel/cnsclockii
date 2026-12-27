@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
-use smartclock_gps::oncore::encode;
+use smartclock_gps::oncore::{MessageId, encode};
 
 use crate::config::{CableDelays, InternalDelay, Settings, SettingsTable, Wanted};
 use crate::geo::offset_m;
@@ -28,6 +28,14 @@ const MILLISECONDS_PER_SECOND: f64 = 1000.0;
 const DOP_PER_TENTH: f64 = 0.1;
 const NO_SAVE: &str = "@@Sm: none on this receiver (not an SSR-M8)";
 
+/// What became of one setting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Outcome {
+    Same,
+    Differs,
+    Sent,
+}
+
 /// What to do with a setting that differs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Apply {
@@ -36,25 +44,25 @@ pub(crate) enum Apply {
     Send,
 }
 
-fn frame_hex(id: smartclock_gps::oncore::MessageId, data: &[u8]) -> String {
+fn frame_hex(id: MessageId, data: &[u8]) -> Result<String> {
     let mut out = [0; MAX_FRAME];
-    let length = encode(id, data, &mut out).unwrap_or(0);
-    out[..length].iter().fold(String::new(), |mut text, byte| {
+    let length = encode(id, data, &mut out).with_context(|| format!("encoding {id}"))?;
+    Ok(out[..length].iter().fold(String::new(), |mut text, byte| {
         if !text.is_empty() {
             text.push(' ');
         }
         let _ = write!(text, "{byte:02x}");
         text
-    })
+    }))
 }
 
 /// Checks one setting; returns 1 if it differs and was not set.
-fn one<S: Setting, P: Port>(receiver: &mut Receiver<P>, wanted: S, apply: Apply) -> Result<usize> {
+fn one<S: Setting, P: Port>(receiver: &mut Receiver<P>, wanted: S, apply: Apply) -> Result<Outcome> {
     // A value the guide does not define is shown raw and set like any other.
     let current = match receiver.query::<S>() {
         Ok(current) if current == wanted => {
             println!("{} {}: {current} ok", S::ID, S::MEANING);
-            return Ok(0);
+            return Ok(Outcome::Same);
         }
         Ok(current) => current.to_string(),
         Err(ReceiverError::Decode(DecodeError::Value { value, .. })) => {
@@ -64,32 +72,39 @@ fn one<S: Setting, P: Port>(receiver: &mut Receiver<P>, wanted: S, apply: Apply)
     };
     println!("{} {}: {current} DIFFERS, want {wanted}", S::ID, S::MEANING);
     match apply {
-        Apply::Report => Ok(1),
+        Apply::Report => Ok(Outcome::Differs),
         Apply::Show => {
-            println!("  would send {}", frame_hex(S::ID, &wanted.encode()));
-            Ok(1)
+            println!("  would send {}", frame_hex(S::ID, &wanted.encode())?);
+            Ok(Outcome::Differs)
         }
         Apply::Send => {
             let answer = receiver.set(&wanted)?;
             ensure!(answer == wanted, "{} answered {answer}, not {wanted}", S::ID);
             println!("  set to {answer}");
-            Ok(0)
+            Ok(Outcome::Sent)
         }
     }
 }
 
-/// Every setting checked against `wanted`; the count left differing.
-pub(crate) fn settings<P: Port>(receiver: &mut Receiver<P>, wanted: &Wanted, apply: Apply) -> Result<usize> {
+/// Every setting checked against `wanted`.
+fn settings<P: Port>(receiver: &mut Receiver<P>, wanted: &Wanted, apply: Apply) -> Result<Vec<Outcome>> {
     let before =
-        one(receiver, wanted.pulse_offset, apply)? + one(receiver, wanted.cable_delays.total(), apply)?;
+        [one(receiver, wanted.pulse_offset, apply)?, one(receiver, wanted.cable_delays.total(), apply)?];
     println!("  {}", wanted.cable_delays);
-    Ok(before
-        + one(receiver, wanted.time_mode, apply)?
-        + one(receiver, wanted.mask_angle, apply)?
-        + one(receiver, wanted.atmospheric_correction, apply)?
-        + one(receiver, wanted.pulse_control, apply)?
-        + one(receiver, wanted.traim, apply)?
-        + one(receiver, wanted.traim_alarm_limit, apply)?)
+    let mut outcomes = before.to_vec();
+    outcomes.extend([
+        one(receiver, wanted.time_mode, apply)?,
+        one(receiver, wanted.mask_angle, apply)?,
+        one(receiver, wanted.atmospheric_correction, apply)?,
+        one(receiver, wanted.pulse_control, apply)?,
+        one(receiver, wanted.traim, apply)?,
+        one(receiver, wanted.traim_alarm_limit, apply)?,
+    ]);
+    Ok(outcomes)
+}
+
+fn count(outcomes: &[Outcome], which: Outcome) -> usize {
+    outcomes.iter().filter(|&&outcome| outcome == which).count()
 }
 
 fn print_offset(what: &str, a: Position, b: Position) {
@@ -111,7 +126,7 @@ pub(crate) fn check<P: Port>(
     wanted: &Wanted,
     position: Option<Position>,
 ) -> Result<bool> {
-    let differ = settings(receiver, wanted, Apply::Report)?;
+    let differ = count(&settings(receiver, wanted, Apply::Report)?, Outcome::Differs);
     let status = receiver.status()?;
     print_hold(&status);
     let mut position_ok = true;
@@ -203,15 +218,16 @@ pub(crate) fn set<P: Port>(
         reset(receiver, send)?;
     }
     let apply = if send { Apply::Send } else { Apply::Show };
-    let differ = settings(receiver, wanted, apply)?;
-    if send {
-        keep(receiver)
-    } else {
-        if differ > 0 {
-            println!("{differ} to set; --yes sends them and saves");
-        }
-        Ok(true)
+    let outcomes = settings(receiver, wanted, apply)?;
+    // After `@@Cf` the defaults are kept too: it cleared what was saved.
+    if count(&outcomes, Outcome::Sent) > 0 || send && with_reset {
+        return keep(receiver);
     }
+    match count(&outcomes, Outcome::Differs) {
+        0 => println!("nothing to set"),
+        differ => println!("{differ} to set; --yes sends them and saves"),
+    }
+    Ok(true)
 }
 
 /// After a change: saved if the receiver has `@@Sm`, else said to last
@@ -713,6 +729,14 @@ mod tests {
         assert!(set(&mut r, &w, true, false).expect("runs"));
         assert_eq!(r.port().commands, [GF, SM]);
         assert!(check(&mut r, &w, None).expect("runs"));
+    }
+
+    #[test]
+    fn set_with_nothing_to_set_does_not_save() {
+        let w = wanted();
+        let mut r = receiver(values(&w), true);
+        assert!(set(&mut r, &w, true, false).expect("runs"));
+        assert!(r.port().commands.is_empty());
     }
 
     #[test]
