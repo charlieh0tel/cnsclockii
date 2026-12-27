@@ -145,3 +145,25 @@ wrong hold it tracked again only once `@@Ga` gave it its position.
 out of range.  A status code the guide does not define (`@@Ha`'s fix,
 `@@Hn`'s codes) is shown as sent, "(not a defined value)".  `@@Sm`
 answered with neither 0 (no change) nor 1 (saved) is an error.
+
+## GPSTime's setup
+
+The messages GPSTime (CNS Systems, Linux) sent the M12+ above when it
+started, in order, from an `strace` of its serial writes; data shown
+where it is one byte.  Its "Set location" (`MainWindow::SetParametersLocation`)
+is the `@@Gd` 0 to `@@Gd` 1 run.
+
+| Step | Messages |
+| ---- | -------- |
+| identify | `@@Cj` twice |
+| every output polled | `@@Cg` 1; rate 0 for `@@Ba`, `@@Ea`, `@@Ha`, `@@Hb`, `@@Bb`, `@@Bk`, `@@Ek`, `@@Bl`, `@@Eq`, `@@Bh`, `@@Bg`, `@@Eg`, `@@Bi` |
+| | `@@Gj`, `@@Bo` 1, `@@AQ` 1 |
+| set location | `@@Gd` 0, `@@Ga`, `@@As`, `@@Au`, `@@Gd` 1 |
+| settings | `@@Aw` 1, `@@Gb`, `@@AP` 0, `@@Gc` 1, `@@Ag` 5, `@@Gd` 1, `@@Aq` 3, `@@Bh` 0, `@@Am` |
+| outputs | `@@Hb` 0, `@@Ha` 1, `@@Bn`, `@@En`, `@@Hn` 0 then 1 |
+| settings | `@@Ay`, `@@Az`, `@@Gc` 1, `@@Ge` 1, `@@Gf` |
+| outputs | `@@Bb` 1, `@@Gk` |
+| every minute | `@@Gj`, `@@Bo` 1 |
+
+It never queries `@@As`.  It leaves `@@Ha`, `@@Hn` and `@@Bb` streaming
+once a second.
