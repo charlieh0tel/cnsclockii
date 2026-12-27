@@ -178,31 +178,46 @@ impl<P: Port> Receiver<P> {
         Ok(S::decode(&answer)?)
     }
 
-    /// Sends `value` and returns the receiver's answer, logged with it.
+    /// Sends `value` and returns the receiver's answer.  Logged whatever
+    /// comes of it: a command may change the receiver without an answer.
     pub(crate) fn set<S: Setting>(&mut self, value: &S) -> Result<S, ReceiverError> {
-        let answer = S::decode(&self.transact(S::ID, &value.encode())?)?;
-        self.events
-            .record(&format!("{} {} ({value}); answered {answer}", S::ID, S::MEANING))
-            .map_err(ReceiverError::Events)?;
-        Ok(answer)
+        let answer = self.transact(S::ID, &value.encode()).and_then(|data| Ok(S::decode(&data)?));
+        self.record(&format!("{} {} ({value})", S::ID, S::MEANING), &answer, |answer| {
+            format!("answered {answer}")
+        })?;
+        answer
     }
 
     /// `@@Sm` 1: every setting to nonvolatile memory.  True if saved.
     pub(crate) fn save(&mut self) -> Result<bool, ReceiverError> {
-        let answer = self.transact(SM, &[SAVE_ALL])?;
-        let saved = answer == [SAVED];
-        self.events
-            .record(&format!("{SM} save all; {}", if saved { "saved" } else { "NOT saved" }))
-            .map_err(ReceiverError::Events)?;
-        Ok(saved)
+        let saved = self.transact(SM, &[SAVE_ALL]).map(|answer| answer == [SAVED]);
+        self.record(&format!("{SM} save all"), &saved, |&saved| {
+            if saved { "saved" } else { "NOT saved" }.to_owned()
+        })?;
+        saved
+    }
+
+    /// Logs `command` with what came of it.
+    fn record<T>(
+        &self,
+        command: &str,
+        result: &Result<T, ReceiverError>,
+        describe: impl Fn(&T) -> String,
+    ) -> Result<(), ReceiverError> {
+        let outcome = match result {
+            Ok(value) => describe(value),
+            Err(error) => format!("FAILED: {error}"),
+        };
+        self.events.record(&format!("{command}; {outcome}")).map_err(ReceiverError::Events)
     }
 
     /// `@@Cf`: every setting to its default, and the almanac, ephemeris,
     /// time and date cleared; every message then polled (M12+ guide, p. 124).
     pub(crate) fn reset(&mut self) -> Result<(), ReceiverError> {
-        self.transact(CF, &[])?;
+        let answer = self.transact(CF, &[]);
         self.last_poll = None;
-        self.events.record(&format!("{CF} set to defaults")).map_err(ReceiverError::Events)
+        self.record(&format!("{CF} set to defaults"), &answer, |_| "done".to_owned())?;
+        answer.map(drop)
     }
 
     /// The messages it streams unasked, each once, as first seen within
@@ -231,8 +246,9 @@ impl<P: Port> Receiver<P> {
 
     /// `id` streamed once a second again.
     pub(crate) fn stream(&mut self, id: MessageId) -> Result<(), ReceiverError> {
-        self.transact(id, &[EVERY_SECOND])?;
-        self.events.record(&format!("{id} once a second")).map_err(ReceiverError::Events)
+        let answer = self.transact(id, &[EVERY_SECOND]);
+        self.record(&format!("{id} once a second"), &answer, |_| "streaming".to_owned())?;
+        answer.map(drop)
     }
 
     /// The next second's `@@Ha`, streamed or polled.
@@ -244,7 +260,8 @@ impl<P: Port> Receiver<P> {
         Ok(PositionStatus::decode(&ha)?)
     }
 
-    /// One second's `@@Ha` and `@@Hn`, streamed or polled.
+    /// The next `@@Ha` and `@@Hn`, streamed or polled; not necessarily the
+    /// same second's, as `@@Hn` carries no time.
     pub(crate) fn status_and_traim(&mut self) -> Result<(PositionStatus, TraimStatus), ReceiverError> {
         let [ha, hn] = match self.kind()? {
             Kind::SsrM8 => self.next_each([HA, HN], self.timeout)?,
@@ -299,6 +316,13 @@ pub(crate) mod fake {
     /// `@@Cj`'s data, less its frame.
     const CJ_DATA: usize = MAX_FRAME - 7;
 
+    /// How the fake fails one message's commands.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum Fault {
+        /// No answer, though the command was received.
+        Silent,
+    }
+
     pub(crate) struct FakePort {
         pub(crate) values: HashMap<MessageId, Vec<u8>>,
         pub(crate) holding: bool,
@@ -306,6 +330,7 @@ pub(crate) mod fake {
         pub(crate) held: Position,
         pub(crate) commands: Vec<MessageId>,
         pub(crate) saved: bool,
+        pub(crate) fault: Option<(MessageId, Fault)>,
         /// An M12+: polled, no `@@Sm`.
         polled: bool,
         /// Streaming `@@Ha` and `@@Hn`: an SSR-M8's, until `@@Cf`.
@@ -323,6 +348,7 @@ pub(crate) mod fake {
                 held,
                 commands: Vec::new(),
                 saved: false,
+                fault: None,
                 polled: false,
                 streams: true,
                 pending: Vec::new(),
@@ -374,6 +400,10 @@ pub(crate) mod fake {
             let body = &data[4..data.len() - 3];
             let query = !body.is_empty() && body.iter().all(|&b| b == QUERY_BYTE)
                 || id == AS && body == HoldPosition::query();
+            if !query && self.fault == Some((id, Fault::Silent)) {
+                self.commands.push(id);
+                return Ok(());
+            }
             if id == SM {
                 self.commands.push(id);
                 if !self.polled {
