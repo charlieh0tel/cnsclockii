@@ -287,14 +287,24 @@ pub(crate) fn position_set<P: Port>(
     }
     // `@@Gd`'s answers are not trusted: after a power cycle the CNS's
     // receiver reads 0 while it holds.  The mode is read from `@@Ha`.
+    // Hold is sent once hold is off, whether or not `@@As` took, so a
+    // failure leaves it holding where it was.
     receiver.set(&PositionControl::Navigate3d)?;
-    let answer = receiver.set(&HoldPosition(position))?;
-    ensure!(answer.0.near(&position), "@@As answered a different position");
-    receiver.set(&PositionControl::Hold)?;
+    let placed = place(receiver, position);
+    let on = receiver.set(&PositionControl::Hold);
+    placed?;
+    on?;
     let status = await_status(receiver, settled_hold, "position hold")?;
     print_hold(&status);
     print_offset("held position from @@As", status.unfiltered, position);
     keep(receiver)
+}
+
+/// `@@As`, checked against its answer.
+fn place<P: Port>(receiver: &mut Receiver<P>, position: Position) -> Result<()> {
+    let answer = receiver.set(&HoldPosition(position))?;
+    ensure!(answer.0.near(&position), "@@As answered a different position");
+    Ok(())
 }
 
 /// In position hold, the auto-survey, if any, over.
@@ -720,6 +730,18 @@ mod tests {
         assert_eq!(r.port().commands, [GD, AS, GD, SM]);
         assert_eq!(r.port().held, target);
         assert!(r.port().holding);
+    }
+
+    /// `@@As` refused: hold is sent again, at the old position, unsaved.
+    #[test]
+    fn position_set_failing_leaves_it_holding() {
+        let target = Position { height: Centimeters(0), ..HELD };
+        let mut r = logging_receiver(values(&wanted()), true, Events::none(), Some((AS, Fault::Refuse)));
+        assert!(position_set(&mut r, target, true).is_err());
+        assert_eq!(r.port().commands, [GD, AS, GD]);
+        assert!(r.port().holding);
+        assert_eq!(r.port().held, HELD);
+        assert!(!r.port().saved);
     }
 
     #[test]

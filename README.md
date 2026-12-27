@@ -76,7 +76,7 @@ without a config.
 | `dump` | the receiver's settings as `[settings]`; needs the config to split `@@Az` |
 | `save [--yes]` | `@@Sm` 1; exit 1 on a receiver without it |
 | `position show` | distances between `@@As`, the held position and `[position]` |
-| `position set (--latitude D --longitude D --height M \| --from-config) [--yes]` | `@@Gd` 0, `@@As`, `@@Gd` 1, waits for the hold, saves |
+| `position set (--latitude D --longitude D --height M \| --from-config) [--yes]` | `@@Gd` 0, `@@As`, `@@Gd` 1, waits for the hold, saves; `@@Gd` 1 is sent even if `@@As` fails |
 | `survey [--yes] [--wait]` | `@@Gd` 3, waits for `@@Ha` to show the auto-survey (10,000 fixes, about 2.8 h) ending in hold; `--wait` follows it and saves |
 | `status` | fix, satellites, antenna, Time RAIM, clock and time from one `@@Ha` and `@@Hn` |
 | `watch [--count N]` | a line a second; flags the hold lost or regained, a Time RAIM alarm, an antenna fault |
