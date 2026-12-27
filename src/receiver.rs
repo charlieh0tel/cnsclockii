@@ -321,6 +321,8 @@ pub(crate) mod fake {
     pub(crate) enum Fault {
         /// No answer, though the command was received.
         Silent,
+        /// Answered with the old value, not applied.
+        Refuse,
     }
 
     pub(crate) struct FakePort {
@@ -402,6 +404,12 @@ pub(crate) mod fake {
                 || id == AS && body == HoldPosition::query();
             if !query && self.fault == Some((id, Fault::Silent)) {
                 self.commands.push(id);
+                return Ok(());
+            }
+            if !query && self.fault == Some((id, Fault::Refuse)) {
+                self.commands.push(id);
+                let old = self.values[&id].clone();
+                self.push(id, &old);
                 return Ok(());
             }
             if id == SM {
