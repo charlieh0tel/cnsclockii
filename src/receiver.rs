@@ -285,9 +285,11 @@ pub(crate) mod fake {
     use std::collections::HashMap;
 
     use super::{CF, CJ, HA, HN, MAX_FRAME, MessageId, POLL_ONCE, Port, SAVE_ALL, SM, encode, io};
-    use crate::m12::{AS, GD, HoldPosition, Position, QUERY_BYTE, Setting, tests::ha_data};
+    use crate::m12::{AS, GD, HoldPosition, Position, PositionControl, QUERY_BYTE, Setting, tests::ha_data};
 
     const HELD: u16 = 0x8020;
+    /// A 3-D fix in auto-survey.
+    const SURVEYING: u16 = 0xE010;
     /// An M12+ in hold: mode 100, no position lock.
     const M12_HELD: u16 = 0x8400;
 
@@ -300,6 +302,7 @@ pub(crate) mod fake {
     pub(crate) struct FakePort {
         pub(crate) values: HashMap<MessageId, Vec<u8>>,
         pub(crate) holding: bool,
+        pub(crate) surveying: bool,
         pub(crate) held: Position,
         pub(crate) commands: Vec<MessageId>,
         pub(crate) saved: bool,
@@ -316,6 +319,7 @@ pub(crate) mod fake {
             Self {
                 values,
                 holding,
+                surveying: false,
                 held,
                 commands: Vec::new(),
                 saved: false,
@@ -331,6 +335,7 @@ pub(crate) mod fake {
 
         fn push_status(&mut self) {
             let status = match (self.holding, self.polled) {
+                _ if self.surveying => SURVEYING,
                 (true, true) => M12_HELD,
                 (true, false) => HELD,
                 (false, _) => NAVIGATING,
@@ -399,7 +404,9 @@ pub(crate) mod fake {
                 if !query {
                     self.commands.push(id);
                     if id == GD {
-                        self.holding = body == [1];
+                        let mode = PositionControl::decode(body).expect("good @@Gd");
+                        self.holding = mode == PositionControl::Hold;
+                        self.surveying = mode == PositionControl::Survey;
                     }
                     if id == AS {
                         self.held = HoldPosition::decode(body).expect("good @@As").0;
