@@ -454,7 +454,7 @@ impl Setting for HoldPosition {
     const MEANING: &'static str = "position-hold position";
 
     /// Every coordinate [`OUT_OF_RANGE`], as the M12 Oncore supplement has
-    /// it (p. 24): the M12+ guide's all-[`QUERY_BYTE`] (p. 95) is -1 mas,
+    /// it (p. 25): the M12+ guide's all-[`QUERY_BYTE`] (p. 95) is -1 mas,
     /// -1 mas, -1 cm, in range, and an M12+ takes it as a position.
     fn query() -> Vec<u8> {
         let mut writer = Writer::default();
@@ -921,7 +921,7 @@ pub(crate) mod tests {
             frame(GF, &TraimAlarmLimit::query()),
             [0x40, 0x40, 0x47, 0x66, 0xFF, 0xFF, 0x21, 0x0D, 0x0A]
         );
-        // M12 Oncore supplement p. 24's query, checksum worked out.
+        // M12 Oncore supplement p. 25's query, checksum worked out.
         let coordinate = [0x7F, 0xFF, 0xFF, 0xFF];
         let mut hold = vec![0x40, 0x40, 0x41, 0x73];
         (0..3).for_each(|_| hold.extend(coordinate));

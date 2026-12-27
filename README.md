@@ -133,7 +133,7 @@ answered a set with its position, the height 1 cm off, and held it with
 `@@Gd` 1; in hold, mode 100 with no position lock.  The guide's `@@As`
 query, 13 bytes of 0xFF (p. 95), is -1 mas, -1 mas, -1 cm: it took that
 as a position, held near 0, 0, 0 and lost every satellite.  So `@@As`
-is queried as the M12 Oncore supplement has it (p. 24), each coordinate
+is queried as the M12 Oncore supplement has it (p. 25), each coordinate
 0x7FFFFFFF, out of range; that answered the held position.  After the
 wrong hold it tracked again only once `@@Ga` gave it its position.
 
