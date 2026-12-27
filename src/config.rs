@@ -225,6 +225,10 @@ impl Config {
             );
             self.wanted(clock).with_context(|| format!("clock {}", clock.serial))?;
         }
+        // Checked once here, not by each command that converts it.
+        if let Some(position) = self.position {
+            position.to_position().context("[position] out of @@As's ranges")?;
+        }
         Ok(())
     }
 }
@@ -363,6 +367,13 @@ ellipsoid_height_m = 30.0
         );
         assert!(config.position.is_some());
         assert_eq!(Settings::from_wanted(&wanted), config.settings);
+    }
+
+    #[test]
+    fn check_rejects_a_position_out_of_range() {
+        let far = EXAMPLE.replace("latitude_deg = 10.0", "latitude_deg = 91.0");
+        assert!(toml::from_str::<Config>(&far).expect("parses").check().is_err());
+        assert!(toml::from_str::<Config>(EXAMPLE).expect("parses").check().is_ok());
     }
 
     #[test]
