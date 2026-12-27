@@ -69,17 +69,19 @@ pub(crate) fn offset_m(a: Position, b: Position) -> (f64, f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Centimeters, Geodetic, MilliArcSeconds, OutOfRange, Position, offset_m};
+    use super::{
+        CENTIMETERS_PER_METER, Centimeters, Geodetic, MilliArcSeconds, OutOfRange, Position, offset_m,
+    };
 
     #[test]
     fn converts_degrees_and_meters_to_receiver_units() {
-        let position = Geodetic { latitude_deg: 37.5, longitude_deg: -122.25, ellipsoid_height_m: -12.345 }
-            .to_position();
+        let position =
+            Geodetic { latitude_deg: 10.5, longitude_deg: -20.25, ellipsoid_height_m: -12.345 }.to_position();
         assert_eq!(
             position,
             Ok(Position {
-                latitude: MilliArcSeconds(135_000_000),
-                longitude: MilliArcSeconds(-440_100_000),
+                latitude: MilliArcSeconds(37_800_000),
+                longitude: MilliArcSeconds(-72_900_000),
                 height: Centimeters(-1_235),
             })
         );
@@ -93,17 +95,25 @@ mod tests {
         assert_eq!(nan.to_position(), Err(OutOfRange));
     }
 
+    /// 1,000 mas of latitude on the mean-radius sphere, meters.
+    const ARC_SECOND_M: f64 = 30.887;
+    const ARC_SECOND_MAS: i32 = 1_000;
+    /// [`ARC_SECOND_M`]'s rounding.
+    const ARC_SECOND_TOLERANCE_M: f64 = 0.001;
+    const HEIGHT_CM: i32 = -19;
+    const HEIGHT_TOLERANCE_M: f64 = 1e-9;
+
     #[test]
     fn offsets_in_meters() {
         let b =
             Position { latitude: MilliArcSeconds(0), longitude: MilliArcSeconds(0), height: Centimeters(0) };
         let a = Position {
-            latitude: MilliArcSeconds(1_000),
+            latitude: MilliArcSeconds(ARC_SECOND_MAS),
             longitude: MilliArcSeconds(0),
-            height: Centimeters(-19),
+            height: Centimeters(HEIGHT_CM),
         };
         let (horizontal, vertical) = offset_m(a, b);
-        assert!((horizontal - 30.887).abs() < 0.001, "{horizontal}");
-        assert!((vertical + 0.19).abs() < 1e-9);
+        assert!((horizontal - ARC_SECOND_M).abs() < ARC_SECOND_TOLERANCE_M, "{horizontal}");
+        assert!((vertical - f64::from(HEIGHT_CM) / CENTIMETERS_PER_METER).abs() < HEIGHT_TOLERANCE_M);
     }
 }
