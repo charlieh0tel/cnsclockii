@@ -13,7 +13,6 @@ mod geo;
 mod m12;
 mod receiver;
 mod revision;
-mod wire;
 
 use std::path::PathBuf;
 use std::process::ExitCode;

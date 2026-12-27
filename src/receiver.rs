@@ -2,34 +2,77 @@
 //! a message with the same ID, and the messages it streams or is polled for.
 
 use std::io;
+use std::num::NonZeroU8;
 use std::time::{Duration, Instant};
 
-use smartclock_gps::oncore::{Deframer, Lengths, MessageId, encode};
+use gps_types::codec::NoRoom;
+use gps_types::units::Seconds;
+use motorola_oncore::framing::{Deframer, MessageId};
+use motorola_oncore::m12::DecodeError;
+use motorola_oncore::m12::defaults::SetToDefaults;
+use motorola_oncore::m12::message::{
+    HA_POSITION_STATUS, HN_TIME_RAIM, HR_INVERSE_DIFFERENTIAL, M12_MAX_RESPONSE, OutputRate,
+    SM_SAVE_CONFIGURATION, WO_UNDOCUMENTED, response_length,
+};
+use motorola_oncore::m12::receiver_id::{self, ReceiverId};
+use motorola_oncore::m12::save::{SaveRequest, SaveResult};
+use motorola_oncore::m12::setting::Setting;
+use motorola_oncore::m12::status::{self, PositionStatus};
+use motorola_oncore::m12::time_raim::{self, TimeRaimStatus};
+use motorola_oncore::message::{BB_VISIBLE_SATELLITES, CF_SET_TO_DEFAULTS, CJ_RECEIVER_ID};
 use thiserror::Error;
 
 use crate::events::Events;
-use crate::m12::{
-    self, CF, CJ, HA, HN, MAX_FRAME, PositionStatus, SAVE_ALL, SAVED, SM, Setting, TraimStatus,
-};
-use crate::wire::DecodeError;
+use crate::m12::{Described, frame, id_lines};
 
 /// How long an answer, or a streamed message, may take.
 pub(crate) const ANSWER_TIMEOUT: Duration = Duration::from_secs(3);
 const READ_SIZE: usize = 256;
 /// `@@Ha` and `@@Hn` once a second, as streamed: each is new once a second.
 const POLL_EVERY: Duration = Duration::from_secs(1);
-/// `@@Ha`'s and `@@Hn`'s rate 0: output once (M12+ guide, pp. 157, 167),
-/// and from then on only when asked (p. 32, table 3.7).  Never sent to an
-/// SSR-M8, whose stream the CNS clock may use.
-const POLL_ONCE: u8 = 0;
-/// The streams `set --reset` restores after `@@Cf`, each with a one-byte
-/// rate (M12+ guide, pp. 157, 167).
-pub(crate) const RESTORABLE: [MessageId; 2] = [HA, HN];
-/// `@@Ha`'s and `@@Hn`'s rate 1: once a second (pp. 157, 167).
-const EVERY_SECOND: u8 = 1;
+/// `@@Ha`'s and `@@Hn`'s rate 1: once a second (M12+ guide, pp. 157, 167).
+const EVERY_SECOND: OutputRate = OutputRate::Every(Seconds(NonZeroU8::MIN));
+/// What a CNS Clock II streams that gps-wire frames for its length alone:
+/// not read, and not streamed again after `@@Cf`.
+const NOT_READ: [MessageId; 3] = [BB_VISIBLE_SATELLITES, HR_INVERSE_DIFFERENTIAL, WO_UNDOCUMENTED];
 /// In `@@Cj`'s model line, the receivers with `@@Sm` (CNS manual, p. 73).
 const SSR_M8_MODEL: &str = "SSR-M8";
-const MODEL_LINE: &str = "MODEL";
+
+/// A message `set --reset` streams again after `@@Cf`; on an M12+ it is
+/// polled instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Stream {
+    /// `@@Ha`.
+    Status,
+    /// `@@Hn`.
+    TimeRaim,
+}
+
+impl Stream {
+    const ALL: [Self; 2] = [Self::Status, Self::TimeRaim];
+
+    pub(crate) fn id(self) -> MessageId {
+        match self {
+            Self::Status => HA_POSITION_STATUS,
+            Self::TimeRaim => HN_TIME_RAIM,
+        }
+    }
+
+    pub(crate) fn of(id: MessageId) -> Option<Self> {
+        Self::ALL.into_iter().find(|stream| stream.id() == id)
+    }
+
+    /// The command that asks for it at `rate`.  Rate 0, [`OutputRate::Once`],
+    /// is output once, and from then on only when asked (M12+ guide, pp.
+    /// 157, 167; p. 32, table 3.7): never sent to an SSR-M8, whose stream
+    /// the CNS clock may use.
+    fn encode(self, rate: OutputRate, out: &mut [u8]) -> Result<usize, NoRoom> {
+        match self {
+            Self::Status => status::encode_request(rate, out),
+            Self::TimeRaim => time_raim::encode_request(rate, out),
+        }
+    }
+}
 
 /// What the receiver does, by its `@@Cj`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,9 +86,13 @@ pub(crate) enum Kind {
 }
 
 impl Kind {
-    fn of(identity: &str) -> Self {
-        let model = identity.lines().find(|line| line.starts_with(MODEL_LINE)).unwrap_or_default();
-        if model.contains(SSR_M8_MODEL) { Self::SsrM8 } else { Self::Other }
+    /// By `@@Cj`'s model line.
+    fn of(identity: &ReceiverId<'_>) -> Self {
+        if identity.model.is_some_and(|model| model.contains(SSR_M8_MODEL)) {
+            Self::SsrM8
+        } else {
+            Self::Other
+        }
     }
 }
 
@@ -93,7 +140,7 @@ pub(crate) enum ReceiverError {
 /// log.
 pub(crate) struct Receiver<P> {
     port: P,
-    deframer: Deframer<MAX_FRAME, Lengths>,
+    deframer: Deframer<M12_MAX_RESPONSE>,
     events: Events,
     timeout: Duration,
     /// From `@@Cj`, once asked.
@@ -106,7 +153,7 @@ impl<P: Port> Receiver<P> {
     pub(crate) fn new(port: P, events: Events) -> Self {
         Self {
             port,
-            deframer: Deframer::new(m12::frame_length),
+            deframer: Deframer::new(response_length),
             events,
             timeout: ANSWER_TIMEOUT,
             kind: None,
@@ -164,34 +211,43 @@ impl<P: Port> Receiver<P> {
         Err(ReceiverError::NoAnswer { id: missing, within })
     }
 
-    fn transact(&mut self, id: MessageId, data: &[u8]) -> Result<Vec<u8>, ReceiverError> {
-        let mut frame = [0; MAX_FRAME];
-        let length = encode(id, data, &mut frame).map_err(io::Error::other)?;
+    /// Sends the command `encode` writes and returns the data of the next
+    /// `id`, its answer.
+    fn transact(
+        &mut self,
+        id: MessageId,
+        encode: impl FnOnce(&mut [u8]) -> Result<usize, NoRoom>,
+    ) -> Result<Vec<u8>, ReceiverError> {
+        let command = frame(encode).map_err(io::Error::other)?;
         self.port.discard_input()?;
         self.deframer.reset();
-        self.port.write_all(&frame[..length])?;
+        self.port.write_all(&command)?;
         self.next(id, self.timeout)
     }
 
     pub(crate) fn query<S: Setting>(&mut self) -> Result<S, ReceiverError> {
-        let answer = self.transact(S::ID, &S::query())?;
-        Ok(S::decode(&answer)?)
+        let answer = self.transact(S::ID, S::encode_query)?;
+        Ok(S::decode_data(&answer)?)
     }
 
     /// Sends `value` and returns the receiver's answer.  Logged whatever
     /// comes of it: a command may change the receiver without an answer.
-    pub(crate) fn set<S: Setting>(&mut self, value: &S) -> Result<S, ReceiverError> {
-        let answer = self.transact(S::ID, &value.encode()).and_then(|data| Ok(S::decode(&data)?));
-        self.record(&format!("{} {} ({value})", S::ID, S::MEANING), &answer, |answer| {
-            format!("answered {answer}")
+    pub(crate) fn set<S: Described>(&mut self, value: &S) -> Result<S, ReceiverError> {
+        let answer =
+            self.transact(S::ID, |out| value.encode(out)).and_then(|data| Ok(S::decode_data(&data)?));
+        self.record(&format!("{} {} ({})", S::ID, S::MEANING, value.shown()), &answer, |answer| {
+            format!("answered {}", answer.shown())
         })?;
         answer
     }
 
-    /// `@@Sm` 1: every setting to nonvolatile memory.  True if saved.
+    /// `@@Sm` 1: every setting to nonvolatile memory.  True if saved, false
+    /// if answered no change.
     pub(crate) fn save(&mut self) -> Result<bool, ReceiverError> {
-        let saved = self.transact(SM, &[SAVE_ALL]).map(|answer| answer == [SAVED]);
-        self.record(&format!("{SM} save all"), &saved, |&saved| {
+        let saved = self
+            .transact(SM_SAVE_CONFIGURATION, |out| SaveRequest::All.encode(out))
+            .and_then(|answer| Ok(SaveResult::decode_data(&answer)? == SaveResult::Saved));
+        self.record(&format!("{SM_SAVE_CONFIGURATION} save all"), &saved, |&saved| {
             if saved { "saved" } else { "NOT saved" }.to_owned()
         })?;
         saved
@@ -214,14 +270,16 @@ impl<P: Port> Receiver<P> {
     /// `@@Cf`: every setting to its default, and the almanac, ephemeris,
     /// time and date cleared; every message then polled (M12+ guide, p. 124).
     pub(crate) fn reset(&mut self) -> Result<(), ReceiverError> {
-        let answer = self.transact(CF, &[]);
+        let answer = self
+            .transact(CF_SET_TO_DEFAULTS, |out| SetToDefaults.encode(out))
+            .and_then(|data| Ok(SetToDefaults::decode_data(&data)?));
         self.last_poll = None;
-        self.record(&format!("{CF} set to defaults"), &answer, |_| "done".to_owned())?;
+        self.record(&format!("{CF_SET_TO_DEFAULTS} set to defaults"), &answer, |_| "done".to_owned())?;
         answer.map(drop)
     }
 
     /// The messages it streams unasked, each once, as first seen within
-    /// an answer's timeout.
+    /// an answer's timeout; those not read left out.
     pub(crate) fn streaming(&mut self) -> Result<Vec<MessageId>, ReceiverError> {
         self.port.discard_input()?;
         self.deframer.reset();
@@ -236,6 +294,7 @@ impl<P: Port> Receiver<P> {
                 chunk = &chunk[taken..];
                 if let Some(Ok(frame)) = frame
                     && !seen.contains(&frame.id())
+                    && !NOT_READ.contains(&frame.id())
                 {
                     seen.push(frame.id());
                 }
@@ -244,9 +303,10 @@ impl<P: Port> Receiver<P> {
         Ok(seen)
     }
 
-    /// `id` streamed once a second again.
-    pub(crate) fn stream(&mut self, id: MessageId) -> Result<(), ReceiverError> {
-        let answer = self.transact(id, &[EVERY_SECOND]);
+    /// `stream` streamed once a second again.
+    pub(crate) fn stream(&mut self, stream: Stream) -> Result<(), ReceiverError> {
+        let id = stream.id();
+        let answer = self.transact(id, |out| stream.encode(EVERY_SECOND, out));
         self.record(&format!("{id} once a second"), &answer, |_| "streaming".to_owned())?;
         answer.map(drop)
     }
@@ -254,20 +314,20 @@ impl<P: Port> Receiver<P> {
     /// The next second's `@@Ha`, streamed or polled.
     pub(crate) fn status(&mut self) -> Result<PositionStatus, ReceiverError> {
         let ha = match self.kind()? {
-            Kind::SsrM8 => self.next(HA, self.timeout)?,
+            Kind::SsrM8 => self.next(HA_POSITION_STATUS, self.timeout)?,
             Kind::Other => self.poll_status()?,
         };
-        Ok(PositionStatus::decode(&ha)?)
+        Ok(PositionStatus::decode_data(&ha)?)
     }
 
     /// The next `@@Ha` and `@@Hn`, streamed or polled; not necessarily the
     /// same second's, as `@@Hn` carries no time.
-    pub(crate) fn status_and_traim(&mut self) -> Result<(PositionStatus, TraimStatus), ReceiverError> {
+    pub(crate) fn status_and_traim(&mut self) -> Result<(PositionStatus, TimeRaimStatus), ReceiverError> {
         let [ha, hn] = match self.kind()? {
-            Kind::SsrM8 => self.next_each([HA, HN], self.timeout)?,
-            Kind::Other => [self.poll_status()?, self.transact(HN, &[POLL_ONCE])?],
+            Kind::SsrM8 => self.next_each([HA_POSITION_STATUS, HN_TIME_RAIM], self.timeout)?,
+            Kind::Other => [self.poll_status()?, self.poll(Stream::TimeRaim)?],
         };
-        Ok((PositionStatus::decode(&ha)?, TraimStatus::decode(&hn)?))
+        Ok((PositionStatus::decode_data(&ha)?, TimeRaimStatus::decode_data(&hn)?))
     }
 
     /// `@@Ha` polled, no sooner than a second after the last.
@@ -276,18 +336,32 @@ impl<P: Port> Receiver<P> {
             std::thread::sleep((last + self.poll_every).saturating_duration_since(Instant::now()));
         }
         self.last_poll = Some(Instant::now());
-        self.transact(HA, &[POLL_ONCE])
+        self.poll(Stream::Status)
     }
 
+    /// `stream` polled: output once.
+    fn poll(&mut self, stream: Stream) -> Result<Vec<u8>, ReceiverError> {
+        self.transact(stream.id(), |out| stream.encode(OutputRate::Once, out))
+    }
+
+    /// `@@Cj`'s data.
+    fn receiver_id(&mut self) -> Result<Vec<u8>, ReceiverError> {
+        let data = self.transact(CJ_RECEIVER_ID, receiver_id::encode_query)?;
+        ReceiverId::decode_data(&data)?;
+        Ok(data)
+    }
+
+    /// `@@Cj`'s text, a line each.
     pub(crate) fn identity(&mut self) -> Result<String, ReceiverError> {
-        Ok(m12::receiver_id(&self.transact(CJ, &[])?))
+        Ok(id_lines(&self.receiver_id()?))
     }
 
     pub(crate) fn kind(&mut self) -> Result<Kind, ReceiverError> {
         if let Some(kind) = self.kind {
             return Ok(kind);
         }
-        let kind = Kind::of(&self.identity()?);
+        let data = self.receiver_id()?;
+        let kind = Kind::of(&ReceiverId::decode_data(&data)?);
         self.kind = Some(kind);
         Ok(kind)
     }
@@ -296,13 +370,25 @@ impl<P: Port> Receiver<P> {
 #[cfg(test)]
 pub(crate) mod fake {
     //! A scripted receiver: answers queries from its settings, applies
-    //! commands, and, as an SSR-M8, saves and streams `@@Ha` and `@@Hn`;
-    //! as an M12+, answers polls for them and ignores `@@Sm`.
+    //! commands, and, as an SSR-M8, saves and streams `@@Ha` and `@@Hn`,
+    //! with `@@Wo` unasked; as an M12+, answers polls for them and ignores
+    //! `@@Sm`.
 
     use std::collections::HashMap;
 
-    use super::{CF, CJ, HA, HN, MAX_FRAME, MessageId, POLL_ONCE, Port, SAVE_ALL, SM, encode, io};
-    use crate::m12::{AS, GD, HoldPosition, Position, PositionControl, QUERY_BYTE, Setting, tests::ha_data};
+    use gps_types::units::Centimeters;
+    use motorola_oncore::framing::{Deframer, MessageId, OVERHEAD, encode};
+    use motorola_oncore::m12::message::{
+        GD_POSITION_CONTROL, M12_MAX_COMMAND, OutputRate, SM_SAVE_CONFIGURATION, WO_UNDOCUMENTED,
+        command_length, response_length,
+    };
+    use motorola_oncore::m12::save::SaveRequest;
+    use motorola_oncore::m12::setting::{HoldPosition, PositionControl, QUERY, Setting};
+    use motorola_oncore::message::{AS_HOLD_POSITION, CF_SET_TO_DEFAULTS, CJ_RECEIVER_ID};
+
+    use super::{EVERY_SECOND, Port, Stream, io};
+    use crate::m12::tests::{ha_data, hn_data};
+    use crate::m12::{Position, frame};
 
     const HELD: u16 = 0x8020;
     /// A 3-D fix in auto-survey.
@@ -313,8 +399,24 @@ pub(crate) mod fake {
     const NAVIGATING: u16 = 0xE080;
     const SSR_M8_IDENTITY: &str = "COPYRIGHT 2021\r\nMODEL #    SSR-M8F+ X\r\n";
     const M12_IDENTITY: &str = "COPYRIGHT 1991-2004 MOTOROLA INC.\r\nMODEL #    P273T12T17\r\n";
-    /// `@@Cj`'s data, less its frame.
-    const CJ_DATA: usize = MAX_FRAME - 7;
+    /// What pads `@@Cj`'s text to its length.
+    const PAD: u8 = b' ';
+
+    /// The length of the data of `id`, as the receiver sends it.
+    fn data_length(id: MessageId) -> usize {
+        response_length(id).expect("a known message") - OVERHEAD
+    }
+
+    /// `@@Cj`'s data: `text`, padded.
+    pub(crate) fn identity_data(text: &str) -> Vec<u8> {
+        let mut data = text.as_bytes().to_vec();
+        data.resize(data_length(CJ_RECEIVER_ID), PAD);
+        data
+    }
+
+    fn request(stream: Stream, rate: OutputRate) -> Vec<u8> {
+        frame(|out| stream.encode(rate, out)).expect("fits")
+    }
 
     /// How the fake fails one message's commands.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -369,25 +471,23 @@ pub(crate) mod fake {
                 (false, _) => NAVIGATING,
             };
             let held = self.held;
-            self.push(HA, &ha_data(status, held));
+            self.push(Stream::Status.id(), &ha_data(status, held));
         }
 
         fn push_traim(&mut self) {
-            let mut hn = vec![1, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0];
-            hn.extend([0; 60]);
-            self.push(HN, &hn);
+            self.push(Stream::TimeRaim.id(), &hn_data());
         }
 
         fn push(&mut self, id: MessageId, data: &[u8]) {
-            let mut out = [0; MAX_FRAME];
-            let length = encode(id, data, &mut out).expect("fits");
-            self.pending.extend_from_slice(&out[..length]);
+            let answer = frame(|out| encode(id, data, out)).expect("fits");
+            self.pending.extend_from_slice(&answer);
         }
     }
 
     impl Port for FakePort {
         fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
             if self.pending.is_empty() && self.streams {
+                self.push(WO_UNDOCUMENTED, &vec![0; data_length(WO_UNDOCUMENTED)]);
                 self.push_status();
                 self.push_traim();
             }
@@ -398,10 +498,13 @@ pub(crate) mod fake {
         }
 
         fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
-            let id = MessageId::new([data[2], data[3]]);
-            let body = &data[4..data.len() - 3];
-            let query = !body.is_empty() && body.iter().all(|&b| b == QUERY_BYTE)
-                || id == AS && body == HoldPosition::query();
+            let mut deframer = Deframer::<M12_MAX_COMMAND>::new(command_length);
+            let (_, event) = deframer.feed(data);
+            let command = event.expect("a whole frame").expect("a good frame");
+            let id = command.id();
+            let body = command.data().to_vec();
+            let query = !body.is_empty() && body.iter().all(|&b| b == QUERY)
+                || id == AS_HOLD_POSITION && body == HoldPosition::query_data();
             if !query && self.fault == Some((id, Fault::Silent)) {
                 self.commands.push(id);
                 return Ok(());
@@ -412,51 +515,50 @@ pub(crate) mod fake {
                 self.push(id, &old);
                 return Ok(());
             }
-            if id == SM {
+            if id == SM_SAVE_CONFIGURATION {
                 self.commands.push(id);
                 if !self.polled {
-                    self.saved = body == [SAVE_ALL];
+                    self.saved = data == frame(|out| SaveRequest::All.encode(out)).expect("fits");
+                    // 1 saved, 0 no change (CNS manual, p. 76).
                     self.push(id, &[u8::from(self.saved)]);
                 }
-            } else if id == CF {
+            } else if id == CF_SET_TO_DEFAULTS {
                 self.commands.push(id);
                 self.streams = false;
                 self.holding = false;
                 self.push(id, &[]);
-            } else if !self.polled && body == [1] && (id == HA || id == HN) {
+            } else if !self.polled && Stream::of(id).is_some_and(|s| data == request(s, EVERY_SECOND)) {
                 self.commands.push(id);
                 self.streams = true;
-            } else if id == CJ {
+            } else if id == CJ_RECEIVER_ID {
                 let identity = if self.polled { M12_IDENTITY } else { SSR_M8_IDENTITY };
-                let mut data = identity.as_bytes().to_vec();
-                data.resize(CJ_DATA, b' ');
-                self.push(id, &data);
-            } else if self.polled && body == [POLL_ONCE] && id == HA {
+                self.push(id, &identity_data(identity));
+            } else if self.polled && data == request(Stream::Status, OutputRate::Once) {
                 self.push_status();
-            } else if self.polled && body == [POLL_ONCE] && id == HN {
+            } else if self.polled && data == request(Stream::TimeRaim, OutputRate::Once) {
                 self.push_traim();
-            } else if self.polled && query && id == AS {
-                let held = self.held;
-                self.push(id, &HoldPosition(held).encode());
+            } else if self.polled && query && id == AS_HOLD_POSITION {
+                let held = self.held.hold().expect("in range");
+                self.push(id, &held.to_data());
             } else {
                 if !query {
                     self.commands.push(id);
-                    if id == GD {
-                        let mode = PositionControl::decode(body).expect("good @@Gd");
-                        self.holding = mode == PositionControl::Hold;
-                        self.surveying = mode == PositionControl::Survey;
+                    if id == GD_POSITION_CONTROL {
+                        let mode = PositionControl::decode_data(&body).expect("good @@Gd");
+                        self.holding = mode == PositionControl::PositionHold;
+                        self.surveying = mode == PositionControl::AutoSurvey;
                     }
-                    if id == AS {
-                        self.held = HoldPosition::decode(body).expect("good @@As").0;
+                    if id == AS_HOLD_POSITION {
+                        self.held = HoldPosition::decode_data(&body).expect("good @@As").into();
                         if self.polled {
                             // An M12+ answers with the height a centimeter off.
-                            let mut answer = self.held;
-                            answer.height.0 += 1;
-                            self.push(id, &HoldPosition(answer).encode());
+                            let answer =
+                                Position { height: Centimeters(self.held.height.0 + 1), ..self.held };
+                            self.push(id, &answer.hold().expect("in range").to_data());
                             return Ok(());
                         }
                     }
-                    self.values.insert(id, body.to_vec());
+                    self.values.insert(id, body.clone());
                 }
                 let answer = self.values[&id].clone();
                 self.push(id, &answer);
@@ -473,16 +575,44 @@ pub(crate) mod fake {
 
 #[cfg(test)]
 mod tests {
-    use super::Kind;
+    use std::collections::HashMap;
+    use std::time::Duration;
+
+    use gps_types::units::{Centimeters, MilliArcSeconds};
+    use motorola_oncore::m12::message::{HA_POSITION_STATUS, HN_TIME_RAIM};
+    use motorola_oncore::m12::receiver_id::ReceiverId;
+
+    use super::fake::{FakePort, identity_data};
+    use super::{Kind, Receiver};
+    use crate::events::Events;
+    use crate::m12::Position;
+
+    fn kind(text: &str) -> Kind {
+        Kind::of(&ReceiverId::decode_data(&identity_data(text)).expect("decodes"))
+    }
 
     #[test]
     fn the_kind_is_the_model_line() {
-        let ssr = "COPYRIGHT 2021 Synergy Sys. LLC\nMODEL #    SSR-M8F+ X\nSERIAL #   1";
-        let m12 = "COPYRIGHT 1991-2004 MOTOROLA INC.\nMODEL #    P273T12T17";
-        let named_elsewhere = "SSR-M8 COMPATIBLE\nMODEL #    P273T12T17";
-        assert_eq!(Kind::of(ssr), Kind::SsrM8);
-        assert_eq!(Kind::of(m12), Kind::Other);
-        assert_eq!(Kind::of(named_elsewhere), Kind::Other);
-        assert_eq!(Kind::of(""), Kind::Other);
+        let ssr = "COPYRIGHT 2021 Synergy Sys. LLC\r\nMODEL #    SSR-M8F+ X\r\nSERIAL #   1\r\n";
+        let m12 = "COPYRIGHT 1991-2004 MOTOROLA INC.\r\nMODEL #    P273T12T17\r\n";
+        let named_elsewhere = "SSR-M8 COMPATIBLE\r\nMODEL #    P273T12T17\r\n";
+        assert_eq!(kind(ssr), Kind::SsrM8);
+        assert_eq!(kind(m12), Kind::Other);
+        assert_eq!(kind(named_elsewhere), Kind::Other);
+        assert_eq!(kind(""), Kind::Other);
+    }
+
+    const SHORT: Duration = Duration::from_millis(200);
+    const NOWHERE: Position =
+        Position { latitude: MilliArcSeconds(0), longitude: MilliArcSeconds(0), height: Centimeters(0) };
+
+    /// An SSR-M8 streams `@@Wo` among `@@Ha` and `@@Hn`: stepped over,
+    /// and not counted as a stream.
+    #[test]
+    fn an_unasked_message_is_stepped_over() {
+        let port = FakePort::new(HashMap::new(), true, NOWHERE);
+        let mut receiver = Receiver::new(port, Events::none()).with_timeout(SHORT);
+        assert!(receiver.status().is_ok());
+        assert_eq!(receiver.streaming().expect("reads"), [HA_POSITION_STATUS, HN_TIME_RAIM]);
     }
 }

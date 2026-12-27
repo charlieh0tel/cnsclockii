@@ -4,8 +4,10 @@
 speaking Motorola M12+ binary at 9600 8N1, on the host it is plugged
 into.  Messages per the M12+ User's Guide rev 6.X
 (`third_party/motorola/m12plus-users-guide.pdf`), `@@Sm` per the CNS
-Clock II manual (2024, p. 76, `third_party/cns/`); framing and units
-from smartclock-gps.
+Clock II manual (2024, p. 76, `third_party/cns/`).  The wire format,
+framing, message IDs and each message's encoding and decoding, comes
+from gps-wire's `motorola-oncore` and `gps-types` crates
+(github.com/charlieh0tel/gps-wire).
 
 Tested on one CNS Clock II only: Rev M (manual, p. 124), with an
 SSR-M8F+ (`@@Cj`: FW V3.54, 15-Feb-22).  The manual (p. 3) lists other
@@ -41,7 +43,7 @@ mask_angle_deg = 5              # @@Ag
 atmospheric_correction = "both" # @@Aq: none, ionospheric, tropospheric, both
 pulse_control = "continuous"    # @@Gc: off, continuous, tracking, traim
 traim = "on"                    # @@Ge: off, on
-traim_alarm_limit_ns = 500      # @@Gf, a multiple of 100
+traim_alarm_limit_ns = 500      # @@Gf, a multiple of 100, 300 to 1000000
 
 [position]                      # optional; left out, the position is left alone
 latitude_deg = 0.0
@@ -57,7 +59,8 @@ as for instruments sharing one antenna cable through a splitter.  The
 internal delay comes from `serial` through the manual's table (p. 124;
 B to I estimated there; Rev H's end, printed 404138, taken as 404318;
 Rev M's, open there, as 404999); a serial outside it is an error.
-`check` and `set` show the sum's parts.  `dump` splits `@@Az` as the
+`check` and `set` show the sum's parts.  A setting outside the guide's
+range is refused when the config is read.  `dump` splits `@@Az` as the
 config does: what is left after the internal and measurement delays is
 the antenna cable's.
 
@@ -103,7 +106,7 @@ Height is above the WGS 84 ellipsoid (`@@As` type 0).
 - `@@Gc`'s query is 40 40 47 63 FF DB 0D 0A; the manual's complete
   string leaves out the 0xFF.
 - It streams `@@Ha`, `@@Hn`, `@@Wo` (CNS's own) and `@@Bb`; the tool
-  skips those it does not read.
+  steps over those it does not read, by gps-wire's lengths.
 
 ## Other receivers
 
@@ -122,8 +125,9 @@ any other, such as the M12+, as polled with no `@@Sm`:
   every setting that differs.  Position hold is then off.  On an SSR-M8,
   whose `@@Cf` also clears what `@@Sm` saved (CNS manual, p. 141), it
   first listens for the messages streamed, refuses if any is not `@@Ha`
-  or `@@Hn`, and after `@@Gb` streams those once a second again; then
-  saves.  Any other receiver stays polled.
+  or `@@Hn` (`@@Bb`, `@@Hr` and `@@Wo`, not read, aside), and after
+  `@@Gb` streams those once a second again; then saves.  Any other
+  receiver stays polled.
 
 Seen on one M12+ timing receiver in a Rev E clock (`@@Cj`: SFTW P/N
 61-G10268A, APR 28 2004, MODEL P273T12T17):
@@ -137,5 +141,7 @@ is queried as the M12 Oncore supplement has it (p. 25), each coordinate
 0x7FFFFFFF, out of range; that answered the held position.  After the
 wrong hold it tracked again only once `@@Ga` gave it its position.
 
-The M12+ codecs here move to smartclock-gps-m12, a crate beside
-smartclock-gps, once it is released.
+`@@As` answered outside its ranges (p. 95) is an error naming the field
+out of range.  A status code the guide does not define (`@@Ha`'s fix,
+`@@Hn`'s codes) is shown as sent, "(not a defined value)".  `@@Sm`
+answered with neither 0 (no change) nor 1 (saved) is an error.

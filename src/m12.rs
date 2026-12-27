@@ -1,382 +1,233 @@
-//! The Motorola M12+ binary messages the CNS Clock II's receiver takes and
-//! sends, each encoded and decoded field by field: M12+ User's Guide rev
-//! 6.X (09FEB05, `third_party/motorola/m12plus-users-guide.pdf`, cited by
-//! printed page), and the CNS Clock II manual (2024, `third_party/cns/`)
-//! for `@@Sm`.  Framing is smartclock-gps's.
+//! What cns makes of the M12+ messages gps-wire's `motorola-oncore`
+//! encodes and decodes: how each value is shown, the position as cns
+//! holds it, and what it reads from `@@Ha`, `@@Hn` and `@@Cj`.  Pages are
+//! the M12+ User's Guide rev 6.X's (09FEB05,
+//! `third_party/motorola/m12plus-users-guide.pdf`), as printed.
 
 use std::fmt;
+use std::ops::RangeInclusive;
 
-use serde::{Deserialize, Serialize};
-use smartclock_gps::oncore::{MessageId, OVERHEAD};
-use smartclock_gps::units::{
-    Centimeters, CentimetersPerSecond, Degrees, HundredNanoseconds, MilliArcSeconds, Nanoseconds,
-    TenthDegrees, Tenths,
+use gps_types::codec::NoRoom;
+use gps_types::units::{Centimeters, MilliArcSeconds, PRNS, Prn, PrnSet, Seconds};
+use gps_types::values::{Position as ReportedPosition, TimeBase};
+use motorola_oncore::m12::Coded;
+use motorola_oncore::m12::message::{M12_MAX_COMMAND, M12_MAX_RESPONSE};
+use motorola_oncore::m12::setting::{
+    AtmosphericCorrectionSelect, CableDelay, CombinedTime, HeightType, HoldPosition, MaskAngle,
+    PositionControl, PulseControl, PulseOffset, Setting, TimeMode, TimeRaimAlarm, TimeRaimSelect,
 };
+use motorola_oncore::m12::status::{
+    AntennaSense, FixStatus, GmtSign, PositionStatus, ReceiverStatus, TimeModeStatus,
+};
+use motorola_oncore::m12::time_raim::PulseStatus;
+use motorola_oncore::units::{HalfDegreesCelsius, OffsetHertz};
+use motorola_oncore::values::{AtmosphericCorrection, PulseMode, RaimAbility, RaimSolution};
 
-use crate::wire::{DecodeError, Reader, Writer};
+/// Room for any frame cns sends or reads.
+const FRAME_ROOM: usize = if M12_MAX_COMMAND > M12_MAX_RESPONSE { M12_MAX_COMMAND } else { M12_MAX_RESPONSE };
 
-/// The data byte a query repeats over a setting's width: out of range, so
-/// the receiver answers with its current value.
-pub(crate) const QUERY_BYTE: u8 = 0xFF;
-
-pub(crate) const AY: MessageId = MessageId::new(*b"Ay");
-pub(crate) const AZ: MessageId = MessageId::new(*b"Az");
-pub(crate) const AW: MessageId = MessageId::new(*b"Aw");
-pub(crate) const AG: MessageId = MessageId::new(*b"Ag");
-pub(crate) const AQ: MessageId = MessageId::new(*b"Aq");
-pub(crate) const AS: MessageId = MessageId::new(*b"As");
-pub(crate) const GC: MessageId = MessageId::new(*b"Gc");
-pub(crate) const GD: MessageId = MessageId::new(*b"Gd");
-pub(crate) const GE: MessageId = MessageId::new(*b"Ge");
-pub(crate) const GF: MessageId = MessageId::new(*b"Gf");
-pub(crate) const HA: MessageId = MessageId::new(*b"Ha");
-pub(crate) const HN: MessageId = MessageId::new(*b"Hn");
-pub(crate) const CJ: MessageId = MessageId::new(*b"Cj");
-pub(crate) const SM: MessageId = MessageId::new(*b"Sm");
-pub(crate) const CF: MessageId = MessageId::new(*b"Cf");
-pub(crate) const GB: MessageId = MessageId::new(*b"Gb");
-
-const HA_LENGTH: usize = 154;
-const HN_LENGTH: usize = 78;
-const CJ_LENGTH: usize = 294;
-const CHANNELS: usize = 12;
-
-/// The whole frame's length of each message this tool reads, for the
-/// deframer; the others the receiver streams (`@@Bb`, `@@Wo`, `@@Hr`) are
-/// skipped.
-pub(crate) fn frame_length(id: MessageId) -> Option<usize> {
-    let data = match id {
-        CF => 0,
-        AW | AG | AQ | GC | GD | GE | SM => 1,
-        GF => 2,
-        AY | AZ => 4,
-        GB => 10,
-        AS => 13,
-        HA => return Some(HA_LENGTH),
-        HN => return Some(HN_LENGTH),
-        CJ => return Some(CJ_LENGTH),
-        _ => return None,
-    };
-    Some(OVERHEAD + data)
+/// The frame one of gps-wire's encoders writes.
+pub(crate) fn frame(encode: impl FnOnce(&mut [u8]) -> Result<usize, NoRoom>) -> Result<Vec<u8>, NoRoom> {
+    let mut out = [0; FRAME_ROOM];
+    let length = encode(&mut out)?;
+    Ok(out[..length].to_vec())
 }
 
-/// The longest frame [`frame_length`] knows.
-pub(crate) const MAX_FRAME: usize = CJ_LENGTH;
+/// After a code or value the guide gives no meaning.
+pub(crate) const UNDEFINED: &str = "(not a defined value)";
 
-/// A receiver setting: queried with [`QUERY_BYTE`] over its width, set
-/// with its value, and answered with its value either way.
-pub(crate) trait Setting: Sized + PartialEq + fmt::Display {
-    const ID: MessageId;
-    const WIDTH: usize;
+/// How cns shows a value in its output and the events log.
+pub(crate) trait Show {
+    fn show(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result;
+
+    fn shown(&self) -> Shown<'_, Self>
+    where
+        Self: Sized,
+    {
+        Shown(self)
+    }
+}
+
+/// A value [`Show`]n, for `format!`.
+#[derive(Debug)]
+pub(crate) struct Shown<'a, T>(&'a T);
+
+impl<T: Show> fmt::Display for Shown<'_, T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.show(f)
+    }
+}
+
+/// A setting as cns checks and sets it, with what it is for its output.
+pub(crate) trait Described: Setting + Show + PartialEq {
     const MEANING: &'static str;
-
-    fn write(&self, writer: &mut Writer);
-
-    fn read(reader: &mut Reader<'_>) -> Result<Self, DecodeError>;
-
-    fn encode(&self) -> Vec<u8> {
-        let mut writer = Writer::default();
-        self.write(&mut writer);
-        writer.into_bytes()
-    }
-
-    fn decode(data: &[u8]) -> Result<Self, DecodeError> {
-        let mut reader = Reader::new(Self::ID, data);
-        let value = Self::read(&mut reader)?;
-        reader.finish()?;
-        Ok(value)
-    }
-
-    fn query() -> Vec<u8> {
-        vec![QUERY_BYTE; Self::WIDTH]
-    }
 }
 
-/// `@@Ay`, the 1 PPS time offset, 0 to 999,999,999 ns (p. 100).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct PulseOffset(pub(crate) Nanoseconds<u32>);
-
-/// `@@Az`, the 1 PPS cable delay correction, 0 to 999,999 ns (p. 102).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct CableDelay(pub(crate) Nanoseconds<u32>);
-
-const PULSE_OFFSET_MAX_NS: u32 = 999_999_999;
-const CABLE_DELAY_MAX_NS: u32 = 999_999;
-
-impl Setting for PulseOffset {
-    const ID: MessageId = AY;
-    const WIDTH: usize = 4;
-    const MEANING: &'static str = "1 PPS offset";
-
-    fn write(&self, writer: &mut Writer) {
-        writer.u32(self.0.0);
-    }
-
-    fn read(reader: &mut Reader<'_>) -> Result<Self, DecodeError> {
-        let ns = reader.u32("offset")?;
-        if ns > PULSE_OFFSET_MAX_NS {
-            return Err(reader.invalid("offset", ns));
-        }
-        Ok(Self(Nanoseconds(ns)))
-    }
-}
-
-impl fmt::Display for PulseOffset {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} ns", self.0.0)
-    }
-}
-
-impl Setting for CableDelay {
-    const ID: MessageId = AZ;
-    const WIDTH: usize = 4;
-    const MEANING: &'static str = "1 PPS cable delay";
-
-    fn write(&self, writer: &mut Writer) {
-        writer.u32(self.0.0);
-    }
-
-    fn read(reader: &mut Reader<'_>) -> Result<Self, DecodeError> {
-        let ns = reader.u32("delay")?;
-        if ns > CABLE_DELAY_MAX_NS {
-            return Err(reader.invalid("delay", ns));
-        }
-        Ok(Self(Nanoseconds(ns)))
-    }
-}
-
-impl fmt::Display for CableDelay {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} ns", self.0.0)
-    }
-}
-
-/// Declares a one-byte setting whose values are named, each with its
-/// byte, its config name and how it prints.
-macro_rules! byte_setting {
-    (
-        $(#[$doc:meta])* $name:ident, $id:expr, $meaning:literal,
-        { $($variant:ident = $value:literal, $text:literal;)+ }
-    ) => {
-        $(#[$doc])*
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-        #[serde(rename_all = "kebab-case")]
-        pub(crate) enum $name {
-            $($variant,)+
-        }
-
-        impl Setting for $name {
-            const ID: MessageId = $id;
-            const WIDTH: usize = 1;
-            const MEANING: &'static str = $meaning;
-
-            fn write(&self, writer: &mut Writer) {
-                writer.u8(match self { $(Self::$variant => $value,)+ });
-            }
-
-            fn read(reader: &mut Reader<'_>) -> Result<Self, DecodeError> {
-                match reader.u8("value")? {
-                    $($value => Ok(Self::$variant),)+
-                    other => Err(reader.invalid("value", other)),
-                }
-            }
-        }
-
-        impl fmt::Display for $name {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str(match self { $(Self::$variant => $text,)+ })
+/// Implements [`Show`] by each value's text.
+macro_rules! show_by_value {
+    ($type:ty { $($value:pat => $text:literal,)+ }) => {
+        impl Show for $type {
+            fn show(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(match self { $($value => $text,)+ })
             }
         }
     };
 }
 
-byte_setting!(
-    /// `@@Aw`, the time the 1 PPS and messages keep (p. 98).
-    TimeMode, AW, "time mode",
-    { Gps = 0, "GPS"; Utc = 1, "UTC"; }
+/// Implements [`Described`], each setting with its meaning.
+macro_rules! described {
+    ($($type:ty: $meaning:literal;)+) => {
+        $(impl Described for $type {
+            const MEANING: &'static str = $meaning;
+        })+
+    };
+}
+
+described!(
+    PulseOffset: "1 PPS offset";
+    CableDelay: "1 PPS cable delay";
+    TimeMode: "time mode";
+    MaskAngle: "satellite mask angle";
+    AtmosphericCorrectionSelect: "atmospheric models";
+    PulseControl: "1 PPS control";
+    PositionControl: "position control";
+    TimeRaimSelect: "Time RAIM";
+    TimeRaimAlarm: "Time RAIM alarm limit";
+    CombinedTime: "date and time";
+    HoldPosition: "position-hold position";
 );
 
-byte_setting!(
-    /// `@@Aq`, the ionospheric and tropospheric models (p. 90).
-    AtmosphericCorrection, AQ, "atmospheric models",
-    { None = 0, "none"; Ionospheric = 1, "ionospheric"; Tropospheric = 2, "tropospheric";
-      Both = 3, "ionospheric and tropospheric"; }
-);
-
-byte_setting!(
-    /// `@@Gc`, when the 1 PPS is put out (p. 144).
-    PulseControl, GC, "1 PPS control",
-    { Off = 0, "off"; Continuous = 1, "on continuously"; Tracking = 2, "on while tracking";
-      Traim = 3, "on while Time RAIM's conditions are met"; }
-);
-
-byte_setting!(
-    /// `@@Gd`, the position mode (p. 146).  The CNS's receiver answers
-    /// `Navigate3d` even while it holds: read the hold from `@@Ha`.
-    PositionControl, GD, "position control",
-    { Navigate3d = 0, "3-D navigation"; Hold = 1, "position hold"; Navigate2d = 2, "2-D navigation";
-      Survey = 3, "auto-survey"; }
-);
-
-byte_setting!(
-    /// `@@Ge`, Time RAIM on or off (p. 148).
-    Traim, GE, "Time RAIM",
-    { Off = 0, "off"; On = 1, "on"; }
-);
-
-/// `@@Ag`, the satellite mask angle, 0 to 89 degrees (p. 74).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct MaskAngle(pub(crate) Degrees<u8>);
-
-const MASK_ANGLE_MAX_DEGREES: u8 = 89;
-
-impl Setting for MaskAngle {
-    const ID: MessageId = AG;
-    const WIDTH: usize = 1;
-    const MEANING: &'static str = "satellite mask angle";
-
-    fn write(&self, writer: &mut Writer) {
-        writer.u8(self.0.0);
-    }
-
-    fn read(reader: &mut Reader<'_>) -> Result<Self, DecodeError> {
-        let degrees = reader.u8("angle")?;
-        if degrees > MASK_ANGLE_MAX_DEGREES {
-            return Err(reader.invalid("angle", degrees));
-        }
-        Ok(Self(Degrees(degrees)))
+impl Show for PulseOffset {
+    fn show(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} ns", self.get().0)
     }
 }
 
-impl fmt::Display for MaskAngle {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} degrees", self.0.0)
+impl Show for CableDelay {
+    fn show(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} ns", self.get().0)
     }
 }
 
-/// `@@Gf`, the Time RAIM alarm limit, 3 to 10,000 hundreds of ns (p. 150).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct TraimAlarmLimit(pub(crate) HundredNanoseconds);
+impl Show for TimeMode {
+    fn show(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.show(f)
+    }
+}
 
-const TRAIM_ALARM_RANGE: std::ops::RangeInclusive<u16> = 3..=10_000;
+impl Show for MaskAngle {
+    fn show(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} degrees", self.get().0)
+    }
+}
+
+/// `@@Gf`'s unit, 100 ns (p. 150).
 pub(crate) const NANOSECONDS_PER_HUNDRED: u32 = 100;
 
-impl Setting for TraimAlarmLimit {
-    const ID: MessageId = GF;
-    const WIDTH: usize = 2;
-    const MEANING: &'static str = "Time RAIM alarm limit";
-
-    fn write(&self, writer: &mut Writer) {
-        writer.u16(self.0.0);
-    }
-
-    fn read(reader: &mut Reader<'_>) -> Result<Self, DecodeError> {
-        let limit = reader.u16("limit")?;
-        if !TRAIM_ALARM_RANGE.contains(&limit) {
-            return Err(reader.invalid("limit", limit));
-        }
-        Ok(Self(HundredNanoseconds(limit)))
+impl Show for TimeRaimAlarm {
+    fn show(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} ns", u32::from(self.get().0) * NANOSECONDS_PER_HUNDRED)
     }
 }
 
-impl fmt::Display for TraimAlarmLimit {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} ns", u32::from(self.0.0) * NANOSECONDS_PER_HUNDRED)
-    }
-}
-
-/// `@@Gb`, the date and time, and the offset from GMT that its messages
-/// show (p. 140).  Taken only while no satellite is tracked, as after
-/// `@@Cf`; otherwise answered with the receiver's own.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct CombinedTime {
-    pub(crate) year: u16,
-    pub(crate) month: u8,
-    pub(crate) day: u8,
-    pub(crate) hour: u8,
-    pub(crate) minute: u8,
-    pub(crate) second: u8,
-    pub(crate) gmt_offset: GmtOffset,
-}
-
-/// Hours and minutes from GMT; `negative` west of it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) struct GmtOffset {
-    pub(crate) negative: bool,
-    pub(crate) hours: u8,
-    pub(crate) minutes: u8,
-}
-
-/// `@@Gb`'s offset sign bytes (p. 141).
-const GMT_POSITIVE: u8 = 0;
-const GMT_NEGATIVE: u8 = 255;
-
-impl Setting for CombinedTime {
-    const ID: MessageId = GB;
-    const WIDTH: usize = 10;
-    const MEANING: &'static str = "date and time";
-
-    fn write(&self, writer: &mut Writer) {
-        writer
-            .u8(self.month)
-            .u8(self.day)
-            .u16(self.year)
-            .u8(self.hour)
-            .u8(self.minute)
-            .u8(self.second)
-            .u8(if self.gmt_offset.negative { GMT_NEGATIVE } else { GMT_POSITIVE })
-            .u8(self.gmt_offset.hours)
-            .u8(self.gmt_offset.minutes);
-    }
-
-    fn read(reader: &mut Reader<'_>) -> Result<Self, DecodeError> {
-        let month = reader.u8("month")?;
-        let day = reader.u8("day")?;
-        let year = reader.u16("year")?;
-        let hour = reader.u8("hour")?;
-        let minute = reader.u8("minute")?;
-        let second = reader.u8("second")?;
-        let negative = match reader.u8("GMT offset sign")? {
-            GMT_POSITIVE => false,
-            GMT_NEGATIVE => true,
-            other => return Err(reader.invalid("GMT offset sign", other)),
-        };
-        let hours = reader.u8("GMT offset hours")?;
-        let minutes = reader.u8("GMT offset minutes")?;
-        Ok(Self {
-            year,
-            month,
-            day,
-            hour,
-            minute,
-            second,
-            gmt_offset: GmtOffset { negative, hours, minutes },
-        })
-    }
-}
-
-impl fmt::Display for CombinedTime {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let o = self.gmt_offset;
+impl Show for CombinedTime {
+    fn show(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let t = self.date_time();
+        let o = self.gmt_offset();
         write!(
             f,
             "{:04}-{:02}-{:02} {:02}:{:02}:{:02}, GMT offset {}{:02}:{:02}",
-            self.year,
-            self.month,
-            self.day,
-            self.hour,
-            self.minute,
-            self.second,
-            if o.negative { '-' } else { '+' },
+            t.year,
+            t.month,
+            t.day,
+            t.hour,
+            t.minute,
+            t.second,
+            if o.sign == Coded::Known(GmtSign::Negative) { '-' } else { '+' },
             o.hours,
             o.minutes
         )
     }
 }
 
-/// A position as the receiver carries it: latitude and longitude in mas,
-/// north and east positive, and GPS (ellipsoid) height (pp. 94, 157).
-/// Its `Debug` and `Display` never show the coordinates.
+impl Show for HoldPosition {
+    fn show(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&Position::from(*self), f)
+    }
+}
+
+show_by_value!(TimeBase { TimeBase::Gps => "GPS", TimeBase::Utc => "UTC", });
+
+show_by_value!(AtmosphericCorrectionSelect {
+    AtmosphericCorrectionSelect(AtmosphericCorrection { ionospheric: false, tropospheric: false }) => "none",
+    AtmosphericCorrectionSelect(AtmosphericCorrection { ionospheric: true, tropospheric: false }) =>
+        "ionospheric",
+    AtmosphericCorrectionSelect(AtmosphericCorrection { ionospheric: false, tropospheric: true }) =>
+        "tropospheric",
+    AtmosphericCorrectionSelect(AtmosphericCorrection { ionospheric: true, tropospheric: true }) =>
+        "ionospheric and tropospheric",
+});
+
+show_by_value!(PulseControl {
+    PulseControl(PulseMode::Off) => "off",
+    PulseControl(PulseMode::Always) => "on continuously",
+    PulseControl(PulseMode::Tracking) => "on while tracking",
+    PulseControl(PulseMode::Confirmed) => "on while Time RAIM's conditions are met",
+});
+
+show_by_value!(PositionControl {
+    PositionControl::ThreeDimensional => "3-D navigation",
+    PositionControl::PositionHold => "position hold",
+    PositionControl::TwoDimensional => "2-D navigation",
+    PositionControl::AutoSurvey => "auto-survey",
+});
+
+show_by_value!(TimeRaimSelect { TimeRaimSelect::Disabled => "off", TimeRaimSelect::Enabled => "on", });
+
+show_by_value!(FixStatus {
+    FixStatus::ThreeDimensional => "3-D fix",
+    FixStatus::TwoDimensional => "2-D fix",
+    FixStatus::Propagate => "propagate",
+    FixStatus::PositionHold => "position hold",
+    FixStatus::Acquiring => "acquiring satellites",
+    FixStatus::BadGeometry => "bad geometry",
+});
+
+show_by_value!(AntennaSense {
+    AntennaSense::Ok => "OK",
+    AntennaSense::Overcurrent => "over current",
+    AntennaSense::Undercurrent => "under current",
+    AntennaSense::NoBiasVoltage => "no voltage",
+});
+
+show_by_value!(RaimSolution {
+    RaimSolution::Ok => "within the alarm limit",
+    RaimSolution::Alarm => "ALARM",
+    RaimSolution::Unknown => "unknown",
+});
+
+show_by_value!(RaimAbility {
+    RaimAbility::Isolation => "detection and isolation possible",
+    RaimAbility::Detection => "detection only",
+    RaimAbility::Neither => "neither detection nor isolation",
+});
+
+// Whether the 1 PPS is put out.
+show_by_value!(PulseStatus { PulseStatus::On => "yes", PulseStatus::Off => "NO", });
+
+/// A status code the guide gives no meaning is shown as sent.
+impl<T: Show> Show for Coded<T> {
+    fn show(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Known(value) => value.show(f),
+            Self::Unknown(code) => write!(f, "{code} {UNDEFINED}"),
+        }
+    }
+}
+
+/// A position as cns holds it: latitude and longitude in mas, north and
+/// east positive, and GPS (ellipsoid) height (pp. 94, 157).  Its `Debug`
+/// and `Display` never show the coordinates, unlike gps-wire's types.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Position {
     pub(crate) latitude: MilliArcSeconds,
@@ -396,24 +247,21 @@ impl fmt::Display for Position {
     }
 }
 
-const LATITUDE_MAX_MAS: i32 = 324_000_000;
-const LONGITUDE_MAX_MAS: i32 = 648_000_000;
-const HEIGHT_RANGE_CM: std::ops::RangeInclusive<i32> = -100_000..=1_800_000;
+/// The most a position answered or held differs from the one sent, by
+/// rounding.
+const ROUNDING_MAS: i32 = 1;
+const ROUNDING_CM: i32 = 1;
 
 impl Position {
-    fn write(&self, writer: &mut Writer) {
-        writer.i32(self.latitude.0).i32(self.longitude.0).i32(self.height.0);
+    /// `@@As` for it, GPS height; `None` outside the receiver's ranges
+    /// (p. 94).
+    pub(crate) fn hold(self) -> Option<HoldPosition> {
+        HoldPosition::new(self.latitude, self.longitude, self.height, HeightType::Gps)
     }
 
-    fn read(reader: &mut Reader<'_>) -> Result<Self, DecodeError> {
-        let latitude = reader.i32("latitude")?;
-        let longitude = reader.i32("longitude")?;
-        let height = reader.i32("height")?;
-        Ok(Self {
-            latitude: MilliArcSeconds(latitude),
-            longitude: MilliArcSeconds(longitude),
-            height: Centimeters(height),
-        })
+    /// Whether every coordinate is within the receiver's ranges (p. 94).
+    pub(crate) fn in_range(self) -> bool {
+        self.hold().is_some()
     }
 
     /// Within the receiver's rounding of `other`: an M12+ answers `@@As`
@@ -423,453 +271,69 @@ impl Position {
             && (self.longitude.0 - other.longitude.0).abs() <= ROUNDING_MAS
             && (self.height.0 - other.height.0).abs() <= ROUNDING_CM
     }
+}
 
-    /// Whether every coordinate is within the receiver's ranges (p. 94).
-    pub(crate) fn in_range(&self) -> bool {
-        self.latitude.0.abs() <= LATITUDE_MAX_MAS
-            && self.longitude.0.abs() <= LONGITUDE_MAX_MAS
-            && HEIGHT_RANGE_CM.contains(&self.height.0)
+impl From<HoldPosition> for Position {
+    fn from(hold: HoldPosition) -> Self {
+        Self { latitude: hold.latitude(), longitude: hold.longitude(), height: hold.height() }
     }
 }
 
-/// A coordinate beyond every range: `@@As` queried, not set.
-const OUT_OF_RANGE: i32 = i32::MAX;
-
-/// The most a position answered or held differs from the one sent, by
-/// rounding.
-const ROUNDING_MAS: i32 = 1;
-const ROUNDING_CM: i32 = 1;
-
-/// `@@As`, the position-hold position, GPS height (p. 94).  Taken only
-/// while position hold is off.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct HoldPosition(pub(crate) Position);
-
-/// `@@As`'s height type: 0, GPS height, is the only one defined.
-const HEIGHT_TYPE_GPS: u8 = 0;
-
-impl Setting for HoldPosition {
-    const ID: MessageId = AS;
-    const WIDTH: usize = 13;
-    const MEANING: &'static str = "position-hold position";
-
-    /// Every coordinate [`OUT_OF_RANGE`], as the M12 Oncore supplement has
-    /// it (p. 25): the M12+ guide's all-[`QUERY_BYTE`] (p. 95) is -1 mas,
-    /// -1 mas, -1 cm, in range, and an M12+ takes it as a position.
-    fn query() -> Vec<u8> {
-        let mut writer = Writer::default();
-        writer.i32(OUT_OF_RANGE).i32(OUT_OF_RANGE).i32(OUT_OF_RANGE).u8(QUERY_BYTE);
-        writer.into_bytes()
-    }
-
-    fn write(&self, writer: &mut Writer) {
-        self.0.write(writer);
-        writer.u8(HEIGHT_TYPE_GPS);
-    }
-
-    fn read(reader: &mut Reader<'_>) -> Result<Self, DecodeError> {
-        let position = Position::read(reader)?;
-        match reader.u8("height type")? {
-            HEIGHT_TYPE_GPS => Ok(Self(position)),
-            other => Err(reader.invalid("height type", other)),
-        }
+/// `@@Ha`'s position, its GPS height.
+impl From<ReportedPosition> for Position {
+    fn from(reported: ReportedPosition) -> Self {
+        Self { latitude: reported.latitude, longitude: reported.longitude, height: reported.ellipsoid }
     }
 }
 
-impl fmt::Display for HoldPosition {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
-    }
+/// In position hold (mode 100).  Position lock (bit 5) is the positioning
+/// receivers' `@@AS` (p. 96), not part of the hold: an M12+ holds with it
+/// clear.
+pub(crate) fn holding(status: ReceiverStatus) -> bool {
+    status.fix() == Coded::Known(FixStatus::PositionHold)
 }
 
-/// `@@Sm`'s argument that saves every setting to nonvolatile memory, and
-/// its answer when saved (CNS Clock II manual, p. 76).
-pub(crate) const SAVE_ALL: u8 = 0x01;
-pub(crate) const SAVED: u8 = 0x01;
-
-/// `@@Ha`'s receiver status word (p. 159).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ReceiverStatus(pub(crate) u16);
-
-/// `@@Ha`'s fix mode, the status word's bits 15-13 (p. 159).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum FixMode {
-    Fix3d,
-    Fix2d,
-    Propagate,
-    Hold,
-    Acquiring,
-    BadGeometry,
-    Reserved(u8),
+/// `@@Ha`'s channels used for the time solution.
+pub(crate) fn used_for_time(status: &PositionStatus) -> usize {
+    status.channels.iter().filter(|channel| channel.status.used_for_time()).count()
 }
 
-/// `@@Ha`'s antenna sense, the status word's bits 2-1 (p. 159).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Antenna {
-    Ok,
-    OverCurrent,
-    UnderCurrent,
-    NoVoltage,
+/// `@@Ha`'s channels used for the position fix.
+pub(crate) fn used_for_position(status: &PositionStatus) -> usize {
+    status.channels.iter().filter(|channel| channel.status.used_for_position()).count()
 }
 
-const MODE_SHIFT: u16 = 13;
-const MODE_MASK: u16 = 0b111;
-const NARROW_BAND: u16 = 1 << 10;
-const COLD_START: u16 = 1 << 7;
-const POSITION_LOCK: u16 = 1 << 5;
-const AUTO_SURVEY: u16 = 1 << 4;
-const INSUFFICIENT_SATELLITES: u16 = 1 << 3;
-const ANTENNA_SHIFT: u16 = 1;
-const ANTENNA_MASK: u16 = 0b11;
+/// `@@Ha`'s oscillator offset and temperature ranges (p. 159).
+const OSCILLATOR_OFFSET_MAX: OffsetHertz = OffsetHertz(250_000);
+const OSCILLATOR_TEMPERATURE_RANGE: RangeInclusive<i16> = -110..=250;
 
-impl ReceiverStatus {
-    pub(crate) fn mode(self) -> FixMode {
-        match (self.0 >> MODE_SHIFT) & MODE_MASK {
-            0b111 => FixMode::Fix3d,
-            0b110 => FixMode::Fix2d,
-            0b101 => FixMode::Propagate,
-            0b100 => FixMode::Hold,
-            0b011 => FixMode::Acquiring,
-            0b010 => FixMode::BadGeometry,
-            other => FixMode::Reserved(u8::try_from(other).unwrap_or(u8::MAX)),
-        }
-    }
-
-    pub(crate) fn position_lock(self) -> bool {
-        self.0 & POSITION_LOCK != 0
-    }
-
-    pub(crate) fn surveying(self) -> bool {
-        self.0 & AUTO_SURVEY != 0
-    }
-
-    pub(crate) fn cold_start(self) -> bool {
-        self.0 & COLD_START != 0
-    }
-
-    pub(crate) fn narrow_band(self) -> bool {
-        self.0 & NARROW_BAND != 0
-    }
-
-    pub(crate) fn insufficient_satellites(self) -> bool {
-        self.0 & INSUFFICIENT_SATELLITES != 0
-    }
-
-    pub(crate) fn antenna(self) -> Antenna {
-        match (self.0 >> ANTENNA_SHIFT) & ANTENNA_MASK {
-            0b00 => Antenna::Ok,
-            0b01 => Antenna::OverCurrent,
-            0b10 => Antenna::UnderCurrent,
-            _ => Antenna::NoVoltage,
-        }
-    }
-
-    /// In position hold (mode 100).  Position lock (bit 5) is the
-    /// positioning receivers' `@@AS` (p. 96), not part of the hold.
-    pub(crate) fn holding(self) -> bool {
-        self.mode() == FixMode::Hold
-    }
+/// Whether the oscillator offset is within the manual's 0 to 250,000 Hz;
+/// the CNS's receiver fills it with something else.
+pub(crate) fn oscillator_offset_in_range(status: &PositionStatus) -> bool {
+    status.oscillator_offset <= OSCILLATOR_OFFSET_MAX
 }
 
-impl fmt::Display for FixMode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Fix3d => f.write_str("3-D fix"),
-            Self::Fix2d => f.write_str("2-D fix"),
-            Self::Propagate => f.write_str("propagate"),
-            Self::Hold => f.write_str("position hold"),
-            Self::Acquiring => f.write_str("acquiring satellites"),
-            Self::BadGeometry => f.write_str("bad geometry"),
-            Self::Reserved(bits) => write!(f, "reserved mode {bits:03b}"),
-        }
-    }
+/// Whether the oscillator temperature is within the manual's -55 to +125
+/// C; the CNS's receiver fills it with something else.
+pub(crate) fn temperature_in_range(status: &PositionStatus) -> bool {
+    let HalfDegreesCelsius(half_degrees) = status.oscillator_temperature;
+    OSCILLATOR_TEMPERATURE_RANGE.contains(&half_degrees)
 }
 
-impl fmt::Display for Antenna {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Ok => "OK",
-            Self::OverCurrent => "over current",
-            Self::UnderCurrent => "under current",
-            Self::NoVoltage => "no voltage",
-        })
-    }
+/// GPS less UTC, once decoded (p. 159).
+pub(crate) fn utc_offset(mode: TimeModeStatus) -> Option<Seconds<i8>> {
+    mode.utc_offset_decoded().then(|| mode.utc_offset())
 }
 
-/// One of `@@Ha`'s twelve channels (p. 158).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) struct Channel {
-    pub(crate) svid: u8,
-    pub(crate) mode: u8,
-    pub(crate) signal: u8,
-    pub(crate) iode: u8,
-    pub(crate) status: u16,
+/// The satellites in `set`, by ID.
+pub(crate) fn satellites(set: PrnSet) -> Vec<u8> {
+    (1..=PRNS).filter_map(Prn::new).filter(|&prn| set.contains(prn)).map(Prn::get).collect()
 }
 
-const CHANNEL_USED_FOR_TIME: u16 = 1 << 11;
-const CHANNEL_USED_FOR_POSITION: u16 = 1 << 7;
-
-impl Channel {
-    pub(crate) fn used_for_time(&self) -> bool {
-        self.status & CHANNEL_USED_FOR_TIME != 0
-    }
-
-    pub(crate) fn used_for_position(&self) -> bool {
-        self.status & CHANNEL_USED_FOR_POSITION != 0
-    }
-}
-
-/// The receiver's date and time of the message (p. 157).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ReceiverTime {
-    pub(crate) year: u16,
-    pub(crate) month: u8,
-    pub(crate) day: u8,
-    pub(crate) hour: u8,
-    pub(crate) minute: u8,
-    pub(crate) second: u8,
-    pub(crate) fraction: Nanoseconds<u32>,
-}
-
-/// `@@Ha`'s time mode and UTC offset byte (p. 159).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct UtcParameters(pub(crate) u8);
-
-const UTC_MODE: u8 = 1 << 7;
-const UTC_OFFSET_DECODED: u8 = 1 << 6;
-const UTC_OFFSET_MASK: u8 = 0b11_1111;
-const UTC_OFFSET_SIGN: u8 = 1 << 5;
-
-impl UtcParameters {
-    pub(crate) fn utc(self) -> bool {
-        self.0 & UTC_MODE != 0
-    }
-
-    /// GPS less UTC, seconds, once decoded.
-    pub(crate) fn offset(self) -> Option<i8> {
-        if self.0 & UTC_OFFSET_DECODED == 0 {
-            return None;
-        }
-        let bits = self.0 & UTC_OFFSET_MASK;
-        let value =
-            i16::from(bits) - if bits & UTC_OFFSET_SIGN != 0 { i16::from(UTC_OFFSET_MASK) + 1 } else { 0 };
-        i8::try_from(value).ok()
-    }
-}
-
-const OSCILLATOR_OFFSET_MAX_HZ: u32 = 250_000;
-const OSCILLATOR_TEMPERATURE_RANGE: std::ops::RangeInclusive<i16> = -110..=250;
-
-/// `@@Ha`, the 12-channel position, status and data message (pp. 156-160).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PositionStatus {
-    pub(crate) time: ReceiverTime,
-    pub(crate) filtered: Position,
-    pub(crate) filtered_msl_height: Centimeters,
-    pub(crate) unfiltered: Position,
-    pub(crate) unfiltered_msl_height: Centimeters,
-    pub(crate) speed_3d: CentimetersPerSecond,
-    pub(crate) speed_2d: CentimetersPerSecond,
-    pub(crate) heading: TenthDegrees,
-    pub(crate) dop: Tenths,
-    pub(crate) visible: u8,
-    pub(crate) tracked: u8,
-    pub(crate) channels: [Channel; CHANNELS],
-    pub(crate) status: ReceiverStatus,
-    pub(crate) reserved: u16,
-    pub(crate) clock_bias: Nanoseconds<i16>,
-    pub(crate) oscillator_offset_hz: u32,
-    /// Half degrees Celsius.
-    pub(crate) oscillator_temperature: i16,
-    pub(crate) utc: UtcParameters,
-    /// The GMT offset's sign (0x00 positive, 0xFF negative), hours, minutes.
-    pub(crate) gmt_offset: (u8, u8, u8),
-    pub(crate) id_tag: [u8; 6],
-}
-
-impl PositionStatus {
-    pub(crate) fn decode(data: &[u8]) -> Result<Self, DecodeError> {
-        let mut r = Reader::new(HA, data);
-        let month = r.u8("month")?;
-        let day = r.u8("day")?;
-        let year = r.u16("year")?;
-        let hour = r.u8("hour")?;
-        let minute = r.u8("minute")?;
-        let second = r.u8("second")?;
-        let fraction = Nanoseconds(r.u32("fractional second")?);
-        let filtered = Position::read(&mut r)?;
-        let filtered_msl_height = Centimeters(r.i32("MSL height")?);
-        let unfiltered = Position::read(&mut r)?;
-        let unfiltered_msl_height = Centimeters(r.i32("unfiltered MSL height")?);
-        let speed_3d = CentimetersPerSecond(r.u16("3-D speed")?);
-        let speed_2d = CentimetersPerSecond(r.u16("2-D speed")?);
-        let heading = TenthDegrees(r.u16("heading")?);
-        let dop = Tenths(r.u16("DOP")?);
-        let visible = r.u8("visible satellites")?;
-        let tracked = r.u8("tracked satellites")?;
-        let mut channels = [Channel::default(); CHANNELS];
-        for channel in &mut channels {
-            *channel = Channel {
-                svid: r.u8("SVID")?,
-                mode: r.u8("channel mode")?,
-                signal: r.u8("signal strength")?,
-                iode: r.u8("IODE")?,
-                status: r.u16("channel status")?,
-            };
-        }
-        let status = ReceiverStatus(r.u16("receiver status")?);
-        let reserved = r.u16("reserved")?;
-        let clock_bias = Nanoseconds(r.i16("clock bias")?);
-        let oscillator_offset_hz = r.u32("oscillator offset")?;
-        let oscillator_temperature = r.i16("oscillator temperature")?;
-        let utc = UtcParameters(r.u8("UTC parameters")?);
-        let gmt_offset = (r.u8("GMT offset sign")?, r.u8("GMT offset hours")?, r.u8("GMT offset minutes")?);
-        let id_tag = r.bytes::<6>("ID tag")?;
-        r.finish()?;
-        Ok(Self {
-            time: ReceiverTime { year, month, day, hour, minute, second, fraction },
-            filtered,
-            filtered_msl_height,
-            unfiltered,
-            unfiltered_msl_height,
-            speed_3d,
-            speed_2d,
-            heading,
-            dop,
-            visible,
-            tracked,
-            channels,
-            status,
-            reserved,
-            clock_bias,
-            oscillator_offset_hz,
-            oscillator_temperature,
-            utc,
-            gmt_offset,
-            id_tag,
-        })
-    }
-
-    /// Whether the oscillator offset is within the manual's 0 to 250,000 Hz;
-    /// the CNS's receiver fills it with something else.
-    pub(crate) fn oscillator_offset_in_range(&self) -> bool {
-        self.oscillator_offset_hz <= OSCILLATOR_OFFSET_MAX_HZ
-    }
-
-    /// Whether the oscillator temperature is within the manual's -55 to
-    /// +125 C; the CNS's receiver fills it with something else.
-    pub(crate) fn temperature_in_range(&self) -> bool {
-        OSCILLATOR_TEMPERATURE_RANGE.contains(&self.oscillator_temperature)
-    }
-
-    pub(crate) fn used_for_time(&self) -> usize {
-        self.channels.iter().filter(|c| c.used_for_time()).count()
-    }
-
-    pub(crate) fn used_for_position(&self) -> usize {
-        self.channels.iter().filter(|c| c.used_for_position()).count()
-    }
-}
-
-/// `@@Hn`'s Time RAIM solution (p. 166).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum TraimSolution {
-    Ok,
-    Alarm,
-    Unknown,
-}
-
-/// `@@Hn`'s Time RAIM status (p. 166).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum TraimDetection {
-    DetectAndIsolate,
-    DetectOnly,
-    Neither,
-}
-
-/// `@@Hn`, the 12-channel Time RAIM status message (pp. 166-167).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct TraimStatus {
-    pub(crate) pulse_on: bool,
-    pub(crate) pulse_gps: bool,
-    pub(crate) solution: TraimSolution,
-    pub(crate) detection: TraimDetection,
-    /// A bit per SVID removed by Time RAIM.
-    pub(crate) removed: u32,
-    pub(crate) accuracy: Nanoseconds<u16>,
-    pub(crate) sawtooth: Nanoseconds<i8>,
-    /// Each channel's SVID and its fractional GPS time estimate.
-    pub(crate) channels: [(u8, Nanoseconds<u32>); CHANNELS],
-}
-
-impl TraimStatus {
-    pub(crate) fn decode(data: &[u8]) -> Result<Self, DecodeError> {
-        let mut r = Reader::new(HN, data);
-        let pulse_on = flag(&mut r, "pulse status")?;
-        let pulse_gps = flag(&mut r, "pulse sync")?;
-        let solution = match r.u8("Time RAIM solution")? {
-            0 => TraimSolution::Ok,
-            1 => TraimSolution::Alarm,
-            2 => TraimSolution::Unknown,
-            other => return Err(r.invalid("Time RAIM solution", other)),
-        };
-        let detection = match r.u8("Time RAIM status")? {
-            0 => TraimDetection::DetectAndIsolate,
-            1 => TraimDetection::DetectOnly,
-            2 => TraimDetection::Neither,
-            other => return Err(r.invalid("Time RAIM status", other)),
-        };
-        let removed = r.u32("removed SVIDs")?;
-        let accuracy = Nanoseconds(r.u16("accuracy estimate")?);
-        let sawtooth = Nanoseconds(r.i8("sawtooth")?);
-        let mut channels = [(0, Nanoseconds(0)); CHANNELS];
-        for channel in &mut channels {
-            *channel = (r.u8("satellite ID")?, Nanoseconds(r.u32("fractional GPS time")?));
-        }
-        r.finish()?;
-        Ok(Self { pulse_on, pulse_gps, solution, detection, removed, accuracy, sawtooth, channels })
-    }
-
-    /// The SVIDs Time RAIM removed, bit n for SVID n + 1.
-    pub(crate) fn removed_svids(&self) -> Vec<u8> {
-        (0..u32::BITS)
-            .filter(|bit| self.removed & (1 << bit) != 0)
-            .filter_map(|bit| u8::try_from(bit + 1).ok())
-            .collect()
-    }
-}
-
-fn flag(r: &mut Reader<'_>, field: &'static str) -> Result<bool, DecodeError> {
-    match r.u8(field)? {
-        0 => Ok(false),
-        1 => Ok(true),
-        other => Err(r.invalid(field, other)),
-    }
-}
-
-impl fmt::Display for TraimSolution {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Ok => "within the alarm limit",
-            Self::Alarm => "ALARM",
-            Self::Unknown => "unknown",
-        })
-    }
-}
-
-impl fmt::Display for TraimDetection {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::DetectAndIsolate => "detection and isolation possible",
-            Self::DetectOnly => "detection only",
-            Self::Neither => "neither detection nor isolation",
-        })
-    }
-}
-
-/// `@@Cj`'s answer, the receiver's identity: lines of ASCII (p. 128).
-pub(crate) fn receiver_id(data: &[u8]) -> String {
-    String::from_utf8_lossy(data)
+/// `@@Cj`'s text as cns shows it: its lines, trimmed, the blank ones left
+/// out (p. 128).
+pub(crate) fn id_lines(text: &[u8]) -> String {
+    String::from_utf8_lossy(text)
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty())
@@ -879,21 +343,22 @@ pub(crate) fn receiver_id(data: &[u8]) -> String {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use smartclock_gps::oncore::encode;
+    use gps_types::units::{Centimeters, MilliArcSeconds, PrnSet, Seconds};
+    use motorola_oncore::framing::OVERHEAD;
+    use motorola_oncore::m12::message::{HA_POSITION_STATUS, HN_TIME_RAIM, response_length};
+    use motorola_oncore::m12::setting::{
+        AtmosphericCorrectionSelect, CableDelay, HoldPosition, MaskAngle, PositionControl, PulseControl,
+        PulseOffset, Setting, TimeMode, TimeRaimAlarm, TimeRaimSelect,
+    };
+    use motorola_oncore::m12::status::{PositionStatus, ReceiverStatus};
 
     use super::{
-        AG, AQ, AS, AW, AY, AZ, Antenna, AtmosphericCorrection, CHANNEL_USED_FOR_TIME, CableDelay,
-        Centimeters, CombinedTime, GC, GD, GE, GF, GmtOffset, HA_LENGTH, HN_LENGTH, HoldPosition,
-        HundredNanoseconds, MAX_FRAME, MaskAngle, MessageId, MilliArcSeconds, Nanoseconds, OVERHEAD,
-        Position, PositionControl, PositionStatus, PulseControl, PulseOffset, ReceiverStatus, Setting,
-        TimeMode, Traim, TraimAlarmLimit, TraimSolution, TraimStatus, UTC_MODE, Writer, receiver_id,
+        Coded, Position, RaimSolution, Show, UNDEFINED, frame, holding, id_lines, satellites,
+        used_for_position, used_for_time, utc_offset,
     };
 
-    fn frame(id: MessageId, data: &[u8]) -> Vec<u8> {
-        let mut out = vec![0; MAX_FRAME];
-        let length = encode(id, data, &mut out).expect("fits");
-        out.truncate(length);
-        out
+    fn query<S: Setting>() -> Vec<u8> {
+        frame(S::encode_query).expect("fits")
     }
 
     /// The manual's complete query strings; `@@Gc`'s with its 0xFF, which
@@ -901,55 +366,35 @@ pub(crate) mod tests {
     #[test]
     fn queries_match_the_manual() {
         assert_eq!(
-            frame(AY, &PulseOffset::query()),
+            query::<PulseOffset>(),
             [0x40, 0x40, 0x41, 0x79, 0xFF, 0xFF, 0xFF, 0xFF, 0x38, 0x0D, 0x0A]
         );
-        assert_eq!(
-            frame(AZ, &CableDelay::query()),
-            [0x40, 0x40, 0x41, 0x7A, 0xFF, 0xFF, 0xFF, 0xFF, 0x3B, 0x0D, 0x0A]
-        );
-        assert_eq!(frame(AW, &TimeMode::query()), [0x40, 0x40, 0x41, 0x77, 0xFF, 0xC9, 0x0D, 0x0A]);
-        assert_eq!(frame(AG, &MaskAngle::query()), [0x40, 0x40, 0x41, 0x67, 0xFF, 0xD9, 0x0D, 0x0A]);
-        assert_eq!(
-            frame(AQ, &AtmosphericCorrection::query()),
-            [0x40, 0x40, 0x41, 0x71, 0xFF, 0xCF, 0x0D, 0x0A]
-        );
-        assert_eq!(frame(GC, &PulseControl::query()), [0x40, 0x40, 0x47, 0x63, 0xFF, 0xDB, 0x0D, 0x0A]);
-        assert_eq!(frame(GD, &PositionControl::query()), [0x40, 0x40, 0x47, 0x64, 0xFF, 0xDC, 0x0D, 0x0A]);
-        assert_eq!(frame(GE, &Traim::query()), [0x40, 0x40, 0x47, 0x65, 0xFF, 0xDD, 0x0D, 0x0A]);
-        assert_eq!(
-            frame(GF, &TraimAlarmLimit::query()),
-            [0x40, 0x40, 0x47, 0x66, 0xFF, 0xFF, 0x21, 0x0D, 0x0A]
-        );
-        // M12 Oncore supplement p. 25's query, checksum worked out.
-        let coordinate = [0x7F, 0xFF, 0xFF, 0xFF];
-        let mut hold = vec![0x40, 0x40, 0x41, 0x73];
-        (0..3).for_each(|_| hold.extend(coordinate));
-        hold.extend([0xFF, 0x4D, 0x0D, 0x0A]);
-        assert_eq!(frame(AS, &HoldPosition::query()), hold);
+        assert_eq!(query::<CableDelay>(), [0x40, 0x40, 0x41, 0x7A, 0xFF, 0xFF, 0xFF, 0xFF, 0x3B, 0x0D, 0x0A]);
+        assert_eq!(query::<TimeMode>(), [0x40, 0x40, 0x41, 0x77, 0xFF, 0xC9, 0x0D, 0x0A]);
+        assert_eq!(query::<MaskAngle>(), [0x40, 0x40, 0x41, 0x67, 0xFF, 0xD9, 0x0D, 0x0A]);
+        assert_eq!(query::<AtmosphericCorrectionSelect>(), [0x40, 0x40, 0x41, 0x71, 0xFF, 0xCF, 0x0D, 0x0A]);
+        assert_eq!(query::<PulseControl>(), [0x40, 0x40, 0x47, 0x63, 0xFF, 0xDB, 0x0D, 0x0A]);
+        assert_eq!(query::<PositionControl>(), [0x40, 0x40, 0x47, 0x64, 0xFF, 0xDC, 0x0D, 0x0A]);
+        assert_eq!(query::<TimeRaimSelect>(), [0x40, 0x40, 0x47, 0x65, 0xFF, 0xDD, 0x0D, 0x0A]);
+        assert_eq!(query::<TimeRaimAlarm>(), [0x40, 0x40, 0x47, 0x66, 0xFF, 0xFF, 0x21, 0x0D, 0x0A]);
     }
 
-    #[test]
-    fn settings_round_trip() {
-        let offset = PulseOffset(Nanoseconds(999_999_000));
-        assert_eq!(PulseOffset::decode(&offset.encode()), Ok(offset));
-        assert_eq!(TraimAlarmLimit::decode(&[0, 5]), Ok(TraimAlarmLimit(HundredNanoseconds(5))));
-        assert_eq!(AtmosphericCorrection::decode(&[3]), Ok(AtmosphericCorrection::Both));
-        let position = Position {
-            latitude: MilliArcSeconds(123_456_789),
-            longitude: MilliArcSeconds(-98_765_432),
-            height: Centimeters(4_321),
-        };
-        assert_eq!(HoldPosition::decode(&HoldPosition(position).encode()), Ok(HoldPosition(position)));
-    }
+    /// `@@As`'s query bytes, `@@As` itself.
+    const AS_HEADER: [u8; 4] = [0x40, 0x40, 0x41, 0x73];
+    /// Out of every coordinate's range: `i32::MAX`.
+    const QUERY_COORDINATE: [u8; 4] = [0x7F, 0xFF, 0xFF, 0xFF];
+    const COORDINATES: usize = 3;
+    /// The height type's query byte, the checksum worked out, CR LF.
+    const AS_TRAILER: [u8; 4] = [0xFF, 0x4D, 0x0D, 0x0A];
 
+    /// The M12 Oncore supplement's query (p. 25), not the guide's thirteen
+    /// 0xFF (p. 95): an M12+ takes those as a position and holds there.
     #[test]
-    fn out_of_range_values_are_errors() {
-        assert!(PulseOffset::decode(&1_000_000_000_u32.to_be_bytes()).is_err());
-        assert!(MaskAngle::decode(&[90]).is_err());
-        assert!(TraimAlarmLimit::decode(&[0, 2]).is_err());
-        assert!(PulseControl::decode(&[4]).is_err());
-        assert!(PositionControl::decode(&[2, 0]).is_err());
+    fn the_hold_position_query_is_out_of_range() {
+        let mut expected = AS_HEADER.to_vec();
+        (0..COORDINATES).for_each(|_| expected.extend(QUERY_COORDINATE));
+        expected.extend(AS_TRAILER);
+        assert_eq!(query::<HoldPosition>(), expected);
     }
 
     #[test]
@@ -961,90 +406,131 @@ pub(crate) mod tests {
 
     /// `@@Ha` receiver status: position hold with position lock.
     pub(crate) const HELD_STATUS: u16 = 0x8020;
+    /// A 3-D fix in a cold start.
+    const COLD_START_STATUS: u16 = 0xE080;
     /// GPS less UTC in [`ha_data`]'s UTC parameters.
     pub(crate) const GPS_LESS_UTC_S: i8 = 18;
-    /// UTC mode, offset decoded, [`GPS_LESS_UTC_S`].
+    /// UTC mode, offset decoded, [`GPS_LESS_UTC_S`] (p. 159).
     const UTC_PARAMETERS: u8 = 0b1101_0010;
+    /// Bit 7 of the UTC parameters: UTC mode.
+    const UTC_MODE: u8 = 1 << 7;
     /// GPS mode, offset decoded, [`GPS_LESS_UTC_S`].
     pub(crate) const GPS_PARAMETERS: u8 = UTC_PARAMETERS & !UTC_MODE;
 
+    /// [`ha_data`]'s date and time, and its other fields.
+    const YEAR: u16 = 2026;
+    const MONTH: u8 = 12;
+    const DAY: u8 = 5;
+    const HOUR: u8 = 3;
+    const MINUTE: u8 = 15;
+    const SECOND: u8 = 20;
+    const DOP_TENTHS: u16 = 12;
+    const VISIBLE: u8 = 11;
+    const TRACKED: u8 = 10;
+    const CHANNELS: u8 = 12;
+    /// The channels, from the first, used for time and position.
+    const USED: u8 = 9;
+    /// Available for position (p. 158).
+    const CHANNEL_MODE: u8 = 8;
+    const SIGNAL: u8 = 40;
+    /// A channel's status bits 11 and 7: used for time and for position.
+    const CHANNEL_USED: u16 = 1 << 11 | 1 << 7;
+    const CLOCK_BIAS_NS: i16 = -12;
+    const OSCILLATOR_OFFSET_HZ: u32 = 12_345;
+    const OSCILLATOR_HALF_DEGREES: i16 = 83;
+    const ID_TAG: [u8; 6] = *b"      ";
+    /// `@@Hn`'s pulse status on, its other codes 0 (p. 167).
+    const PULSE_ON: u8 = 1;
+    const SIGMA_NS: u16 = 4;
+
+    /// A message's data, field by field: gps-wire encodes no answer.
+    #[derive(Debug, Default)]
+    struct Fields(Vec<u8>);
+
+    impl Fields {
+        fn put<const N: usize>(&mut self, bytes: [u8; N]) -> &mut Self {
+            self.0.extend(bytes);
+            self
+        }
+
+        fn position(&mut self, position: Position) -> &mut Self {
+            self.put(position.latitude.0.to_be_bytes())
+                .put(position.longitude.0.to_be_bytes())
+                .put(position.height.0.to_be_bytes())
+                .put(0_i32.to_be_bytes())
+        }
+    }
+
+    /// `@@Ha`'s data (pp. 157 to 160).
     pub(crate) fn ha_data(status: u16, position: Position) -> Vec<u8> {
-        let mut w = Writer::default();
-        w.u8(12).u8(5).u16(2026).u8(3).u8(15).u8(20).u32(0);
-        for _ in 0..2 {
-            position.write(&mut w);
-            w.i32(0);
+        let mut f = Fields::default();
+        f.put([MONTH, DAY]).put(YEAR.to_be_bytes()).put([HOUR, MINUTE, SECOND]).put(0_u32.to_be_bytes());
+        f.position(position).position(position);
+        f.put(0_u16.to_be_bytes()).put(0_u16.to_be_bytes()).put(0_u16.to_be_bytes());
+        f.put(DOP_TENTHS.to_be_bytes()).put([VISIBLE, TRACKED]);
+        for svid in 1..=CHANNELS {
+            let channel_status = if svid <= USED { CHANNEL_USED } else { 0 };
+            f.put([svid, CHANNEL_MODE, SIGNAL, 0]).put(channel_status.to_be_bytes());
         }
-        w.u16(0).u16(0).u16(0).u16(12).u8(11).u8(10);
-        for svid in 1..=12_u8 {
-            w.u8(svid).u8(8).u8(40).u8(0).u16(if svid <= 9 { CHANNEL_USED_FOR_TIME } else { 0 });
+        f.put(status.to_be_bytes()).put(0_u16.to_be_bytes()).put(CLOCK_BIAS_NS.to_be_bytes());
+        f.put(OSCILLATOR_OFFSET_HZ.to_be_bytes()).put(OSCILLATOR_HALF_DEGREES.to_be_bytes());
+        f.put([UTC_PARAMETERS, 0, 0, 0]).put(ID_TAG);
+        f.0
+    }
+
+    /// `@@Hn`'s data (p. 167): the 1 PPS on and UTC, Time RAIM within its
+    /// limit, nothing removed, every channel empty.
+    pub(crate) fn hn_data() -> Vec<u8> {
+        let mut f = Fields::default();
+        f.put([PULSE_ON, 0, 0, 0]).put(0_u32.to_be_bytes()).put(SIGMA_NS.to_be_bytes()).put([0]);
+        for _ in 0..CHANNELS {
+            f.put([0]).put(0_u32.to_be_bytes());
         }
-        w.u16(status).u16(0).u16(0xFFF4).u32(12_345).u16(83).u8(UTC_PARAMETERS).u8(0).u8(0).u8(0);
-        for _ in 0..6 {
-            w.u8(b' ');
-        }
-        w.into_bytes()
+        f.0
     }
 
     #[test]
-    fn decodes_position_status() {
-        let position =
-            Position { latitude: MilliArcSeconds(5), longitude: MilliArcSeconds(-6), height: Centimeters(7) };
-        let data = ha_data(0x8020, position);
-        assert_eq!(data.len() + OVERHEAD, HA_LENGTH);
-        let status = PositionStatus::decode(&data).expect("decodes");
-        assert_eq!(status.time.year, 2026);
-        assert_eq!(status.unfiltered, position);
-        assert!(status.status.holding());
-        assert_eq!(status.status.antenna(), Antenna::Ok);
-        assert_eq!(status.used_for_time(), 9);
-        assert_eq!(status.clock_bias, Nanoseconds(-12));
-        assert!(status.utc.utc());
-        assert_eq!(status.utc.offset(), Some(18));
-        assert!(!ReceiverStatus(0xE080).holding());
-        assert!(ReceiverStatus(0xE080).cold_start());
+    fn the_fixtures_are_the_guides_lengths() {
+        assert_eq!(Some(ha_data(HELD_STATUS, NOWHERE).len() + OVERHEAD), response_length(HA_POSITION_STATUS));
+        assert_eq!(Some(hn_data().len() + OVERHEAD), response_length(HN_TIME_RAIM));
     }
 
+    const NOWHERE: Position =
+        Position { latitude: MilliArcSeconds(0), longitude: MilliArcSeconds(0), height: Centimeters(0) };
+
     #[test]
-    fn decodes_traim_status() {
-        let mut w = Writer::default();
-        w.u8(1).u8(0).u8(1).u8(0).u32(0b101).u16(4).u8(0xFE);
-        for svid in 1..=12_u8 {
-            w.u8(svid).u32(999_999_990);
-        }
-        let data = w.into_bytes();
-        assert_eq!(data.len() + OVERHEAD, HN_LENGTH);
-        let traim = TraimStatus::decode(&data).expect("decodes");
-        assert_eq!(traim.solution, TraimSolution::Alarm);
-        assert_eq!(traim.sawtooth, Nanoseconds(-2));
-        assert_eq!(traim.removed_svids(), [1, 3]);
+    fn reads_the_hold_the_channels_and_the_utc_offset() {
+        let status = PositionStatus::decode_data(&ha_data(HELD_STATUS, NOWHERE)).expect("decodes");
+        assert!(holding(status.receiver_status));
+        assert!(!holding(ReceiverStatus(COLD_START_STATUS)));
+        assert_eq!(used_for_time(&status), usize::from(USED));
+        assert_eq!(used_for_position(&status), usize::from(USED));
+        assert_eq!(utc_offset(status.time_mode), Some(Seconds(GPS_LESS_UTC_S)));
     }
 
-    const SOME_TIME: CombinedTime = CombinedTime {
-        year: 2026,
-        month: 12,
-        day: 25,
-        hour: 3,
-        minute: 4,
-        second: 5,
-        gmt_offset: GmtOffset { negative: true, hours: 8, minutes: 0 },
-    };
-    /// `@@Gb`'s offset sign, after the date and time.
-    const SIGN_INDEX: usize = 7;
+    /// Bits 0 and 2: satellites 1 and 3.
+    const REMOVED_BITS: u32 = 0b101;
+    const REMOVED: [u8; 2] = [1, 3];
 
     #[test]
-    fn combined_time_round_trips() {
-        let data = SOME_TIME.encode();
-        assert_eq!(data.len(), CombinedTime::WIDTH);
-        assert_eq!(CombinedTime::decode(&data).expect("decodes"), SOME_TIME);
-        let mut odd_sign = data;
-        odd_sign[SIGN_INDEX] = 1;
-        assert!(CombinedTime::decode(&odd_sign).is_err());
+    fn removed_satellites_by_id() {
+        assert_eq!(satellites(PrnSet::from_bits(REMOVED_BITS)), REMOVED);
+        assert!(satellites(PrnSet::EMPTY).is_empty());
+    }
+
+    /// A code `@@Hn`'s solution does not define (p. 167).
+    const UNDEFINED_CODE: u8 = 7;
+
+    #[test]
+    fn undefined_codes_show_as_sent() {
+        let solution: Coded<RaimSolution> = Coded::Unknown(UNDEFINED_CODE);
+        assert_eq!(solution.shown().to_string(), format!("{UNDEFINED_CODE} {UNDEFINED}"));
+        assert_eq!(Coded::Known(RaimSolution::Alarm).shown().to_string(), "ALARM");
     }
 
     #[test]
     fn receiver_id_lines() {
         let text = b"\r\nCOPYRIGHT 2021\r\nSFTW P/N # 160S1287-SW\r\n   \r\n";
-        assert_eq!(receiver_id(text), "COPYRIGHT 2021\nSFTW P/N # 160S1287-SW");
+        assert_eq!(id_lines(text), "COPYRIGHT 2021\nSFTW P/N # 160S1287-SW");
     }
 }

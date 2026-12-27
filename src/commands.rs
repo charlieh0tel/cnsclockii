@@ -5,17 +5,23 @@ use std::fmt::Write as _;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
-use smartclock_gps::oncore::{MessageId, encode};
+use gps_types::values::{DateTime, TimeBase};
+use motorola_oncore::m12::setting::{
+    AtmosphericCorrectionSelect, CableDelay, CombinedTime, HoldPosition, MaskAngle, PositionControl,
+    PulseControl, PulseOffset, Setting, TimeMode, TimeRaimAlarm, TimeRaimSelect,
+};
+use motorola_oncore::m12::status::{AntennaSense, GmtSign, PositionStatus, ReceiverStatus};
+use motorola_oncore::m12::time_raim::TimeRaimStatus;
+use motorola_oncore::m12::{Coded, DecodeError};
+use motorola_oncore::values::RaimSolution;
 
 use crate::config::{CableDelays, InternalDelay, Settings, SettingsTable, Wanted};
 use crate::geo::offset_m;
 use crate::m12::{
-    AtmosphericCorrection, CableDelay, CombinedTime, GmtOffset, HoldPosition, MAX_FRAME, MaskAngle, Position,
-    PositionControl, PositionStatus, PulseControl, PulseOffset, ReceiverStatus, Setting, TimeMode, Traim,
-    TraimAlarmLimit, TraimSolution, TraimStatus,
+    Described, Position, Show, UNDEFINED, frame, holding, oscillator_offset_in_range, satellites,
+    temperature_in_range, used_for_position, used_for_time, utc_offset,
 };
-use crate::receiver::{Kind, Port, RESTORABLE, Receiver, ReceiverError};
-use crate::wire::DecodeError;
+use crate::receiver::{Kind, Port, Receiver, ReceiverError, Stream};
 
 /// How long a mode set with `@@Gd` may take to show in `@@Ha`.
 const MODE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -44,10 +50,10 @@ pub(crate) enum Apply {
     Send,
 }
 
-fn frame_hex(id: MessageId, data: &[u8]) -> Result<String> {
-    let mut out = [0; MAX_FRAME];
-    let length = encode(id, data, &mut out).with_context(|| format!("encoding {id}"))?;
-    Ok(out[..length].iter().fold(String::new(), |mut text, byte| {
+/// The command `setting` sets, in hex.
+fn frame_hex<S: Described>(setting: &S) -> Result<String> {
+    let command = frame(|out| setting.encode(out)).with_context(|| format!("encoding {}", S::ID))?;
+    Ok(command.iter().fold(String::new(), |mut text, byte| {
         if !text.is_empty() {
             text.push(' ');
         }
@@ -57,30 +63,28 @@ fn frame_hex(id: MessageId, data: &[u8]) -> Result<String> {
 }
 
 /// Checks one setting; returns 1 if it differs and was not set.
-fn one<S: Setting, P: Port>(receiver: &mut Receiver<P>, wanted: S, apply: Apply) -> Result<Outcome> {
+fn one<S: Described, P: Port>(receiver: &mut Receiver<P>, wanted: S, apply: Apply) -> Result<Outcome> {
     // A value the guide does not define is shown raw and set like any other.
     let current = match receiver.query::<S>() {
         Ok(current) if current == wanted => {
-            println!("{} {}: {current} ok", S::ID, S::MEANING);
+            println!("{} {}: {} ok", S::ID, S::MEANING, current.shown());
             return Ok(Outcome::Same);
         }
-        Ok(current) => current.to_string(),
-        Err(ReceiverError::Decode(DecodeError::Value { value, .. })) => {
-            format!("{value} (not a defined value)")
-        }
+        Ok(current) => current.shown().to_string(),
+        Err(ReceiverError::Decode(DecodeError::OutOfRange { value, .. })) => format!("{value} {UNDEFINED}"),
         Err(error) => return Err(error.into()),
     };
-    println!("{} {}: {current} DIFFERS, want {wanted}", S::ID, S::MEANING);
+    println!("{} {}: {current} DIFFERS, want {}", S::ID, S::MEANING, wanted.shown());
     match apply {
         Apply::Report => Ok(Outcome::Differs),
         Apply::Show => {
-            println!("  would send {}", frame_hex(S::ID, &wanted.encode())?);
+            println!("  would send {}", frame_hex(&wanted)?);
             Ok(Outcome::Differs)
         }
         Apply::Send => {
             let answer = receiver.set(&wanted)?;
-            ensure!(answer == wanted, "{} answered {answer}, not {wanted}", S::ID);
-            println!("  set to {answer}");
+            ensure!(answer == wanted, "{} answered {}, not {}", S::ID, answer.shown(), wanted.shown());
+            println!("  set to {}", answer.shown());
             Ok(Outcome::Sent)
         }
     }
@@ -113,10 +117,10 @@ fn print_offset(what: &str, a: Position, b: Position) {
 }
 
 fn print_hold(status: &PositionStatus) {
-    let s = status.status;
+    let s = status.receiver_status;
     let lock = if s.position_lock() { "position lock" } else { "no position lock" };
-    let verdict = if s.holding() { "ok" } else { "NOT HOLDING" };
-    println!("@@Ha {}, {lock}: {verdict}", s.mode());
+    let verdict = if holding(s) { "ok" } else { "NOT HOLDING" };
+    println!("@@Ha {}, {lock}: {verdict}", s.fix().shown());
 }
 
 /// `check`: every setting, the hold and, if configured, the position.
@@ -131,7 +135,7 @@ pub(crate) fn check<P: Port>(
     print_hold(&status);
     let mut position_ok = true;
     if let Some(position) = position {
-        let hold = receiver.query::<HoldPosition>()?.0;
+        let hold = Position::from(receiver.query::<HoldPosition>()?);
         position_ok = hold.near(&position);
         println!(
             "@@As position-hold position: {}",
@@ -140,24 +144,24 @@ pub(crate) fn check<P: Port>(
         if !position_ok {
             print_offset("  @@As from the config", hold, position);
         }
-        print_offset("held position from the config", status.unfiltered, position);
+        print_offset("held position from the config", status.unfiltered.into(), position);
     }
-    Ok(differ == 0 && status.status.holding() && position_ok)
+    Ok(differ == 0 && holding(status.receiver_status) && position_ok)
 }
 
 /// The host's time now, as `@@Gb` takes it: UTC.
 fn host_time() -> Result<CombinedTime> {
     let now = jiff::tz::TimeZone::UTC.to_datetime(jiff::Timestamp::now());
     let byte = |value: i8| u8::try_from(value).context("a negative date or time field");
-    Ok(CombinedTime {
+    let date_time = DateTime {
         year: u16::try_from(now.year()).context("a year before 0")?,
         month: byte(now.month())?,
         day: byte(now.day())?,
         hour: byte(now.hour())?,
         minute: byte(now.minute())?,
         second: byte(now.second())?,
-        gmt_offset: GmtOffset::default(),
-    })
+    };
+    CombinedTime::new(date_time, GmtSign::Positive, 0, 0).context("the host's time is outside @@Gb's range")
 }
 
 /// `set --reset`: `@@Cf`, then `@@Gb` with the host's UTC, which the
@@ -172,7 +176,7 @@ fn reset<P: Port>(receiver: &mut Receiver<P>, send: bool) -> Result<()> {
         Kind::Other => Vec::new(),
     };
     let unknown: Vec<String> =
-        streams.iter().filter(|id| !RESTORABLE.contains(id)).map(ToString::to_string).collect();
+        streams.iter().filter(|&&id| Stream::of(id).is_none()).map(ToString::to_string).collect();
     ensure!(
         unknown.is_empty(),
         "--reset: it streams {}, which cns cannot stream again; nothing sent",
@@ -194,14 +198,15 @@ fn reset<P: Port>(receiver: &mut Receiver<P>, send: bool) -> Result<()> {
     println!("@@Cf set to defaults: done; position hold is off until `position set`");
     let time = host_time()?;
     let answer = receiver.set(&time)?;
+    let (id, meaning) = (CombinedTime::ID, CombinedTime::MEANING);
     if answer == time {
-        println!("{} {}: {answer}", CombinedTime::ID, CombinedTime::MEANING);
+        println!("{id} {meaning}: {}", answer.shown());
     } else {
-        println!("{} {}: answered {answer}, not {time}: NOT TAKEN", CombinedTime::ID, CombinedTime::MEANING);
+        println!("{id} {meaning}: answered {}, not {}: NOT TAKEN", answer.shown(), time.shown());
     }
-    for &id in &streams {
-        receiver.stream(id)?;
-        println!("{id}: streamed once a second again");
+    for stream in streams.into_iter().filter_map(Stream::of) {
+        receiver.stream(stream)?;
+        println!("{}: streamed once a second again", stream.id());
     }
     Ok(())
 }
@@ -265,10 +270,10 @@ pub(crate) fn dump<P: Port>(
         cable_delays: CableDelays::split(receiver.query::<CableDelay>()?, internal, like)?,
         time_mode: receiver.query::<TimeMode>()?,
         mask_angle: receiver.query::<MaskAngle>()?,
-        atmospheric_correction: receiver.query::<AtmosphericCorrection>()?,
+        atmospheric_correction: receiver.query::<AtmosphericCorrectionSelect>()?,
         pulse_control: receiver.query::<PulseControl>()?,
-        traim: receiver.query::<Traim>()?,
-        traim_alarm_limit: receiver.query::<TraimAlarmLimit>()?,
+        traim: receiver.query::<TimeRaimSelect>()?,
+        traim_alarm_limit: receiver.query::<TimeRaimAlarm>()?,
     };
     Ok(toml::to_string(&SettingsTable { settings: Settings::from_wanted(&wanted) })?)
 }
@@ -278,11 +283,12 @@ pub(crate) fn dump<P: Port>(
 pub(crate) fn position_show<P: Port>(receiver: &mut Receiver<P>, configured: Option<Position>) -> Result<()> {
     let status = receiver.status()?;
     print_hold(&status);
-    let hold = receiver.query::<HoldPosition>()?.0;
-    print_offset("held position from @@As", status.unfiltered, hold);
+    let hold = Position::from(receiver.query::<HoldPosition>()?);
+    let held = Position::from(status.unfiltered);
+    print_offset("held position from @@As", held, hold);
     if let Some(position) = configured {
         print_offset("@@As from the config", hold, position);
-        print_offset("held position from the config", status.unfiltered, position);
+        print_offset("held position from the config", held, position);
     }
     Ok(())
 }
@@ -293,7 +299,7 @@ pub(crate) fn position_set<P: Port>(
     position: Position,
     send: bool,
 ) -> Result<bool> {
-    ensure!(position.in_range(), "position outside the receiver's ranges");
+    let hold = position.hold().context("position outside the receiver's ranges")?;
     if !send {
         println!(
             "would send @@Gd 0 (hold off; @@As is taken only then), @@As (the position, GPS height), @@Gd 1, then @@Sm 1"
@@ -305,27 +311,27 @@ pub(crate) fn position_set<P: Port>(
     // receiver reads 0 while it holds.  The mode is read from `@@Ha`.
     // Hold is sent once hold is off, whether or not `@@As` took, so a
     // failure leaves it holding where it was.
-    receiver.set(&PositionControl::Navigate3d)?;
-    let placed = place(receiver, position);
-    let on = receiver.set(&PositionControl::Hold);
+    receiver.set(&PositionControl::ThreeDimensional)?;
+    let placed = place(receiver, hold);
+    let on = receiver.set(&PositionControl::PositionHold);
     placed?;
     on?;
     let status = await_status(receiver, settled_hold, "position hold")?;
     print_hold(&status);
-    print_offset("held position from @@As", status.unfiltered, position);
+    print_offset("held position from @@As", status.unfiltered.into(), position);
     keep(receiver)
 }
 
 /// `@@As`, checked against its answer.
-fn place<P: Port>(receiver: &mut Receiver<P>, position: Position) -> Result<()> {
-    let answer = receiver.set(&HoldPosition(position))?;
-    ensure!(answer.0.near(&position), "@@As answered a different position");
+fn place<P: Port>(receiver: &mut Receiver<P>, hold: HoldPosition) -> Result<()> {
+    let answer = Position::from(receiver.set(&hold)?);
+    ensure!(answer.near(&hold.into()), "@@As answered a different position");
     Ok(())
 }
 
 /// In position hold, the auto-survey, if any, over.
 fn settled_hold(status: ReceiverStatus) -> bool {
-    status.holding() && !status.surveying()
+    holding(status) && !status.autosurvey()
 }
 
 /// The first `@@Ha` whose status is `wanted`, within [`MODE_TIMEOUT`].
@@ -337,11 +343,11 @@ fn await_status<P: Port>(
     let deadline = Instant::now() + MODE_TIMEOUT;
     loop {
         let status = receiver.status()?;
-        if wanted(status.status) {
+        if wanted(status.receiver_status) {
             return Ok(status);
         }
         if Instant::now() >= deadline {
-            bail!("no {what} within {MODE_TIMEOUT:?}: {}", status.status.mode());
+            bail!("no {what} within {MODE_TIMEOUT:?}: {}", status.receiver_status.fix().shown());
         }
     }
 }
@@ -357,8 +363,8 @@ pub(crate) fn survey<P: Port>(receiver: &mut Receiver<P>, send: bool, wait: bool
         return Ok(true);
     }
     // `@@Gd`'s answer is not trusted; see `position_set`.
-    receiver.set(&PositionControl::Survey)?;
-    await_status(receiver, ReceiverStatus::surveying, "auto-survey")?;
+    receiver.set(&PositionControl::AutoSurvey)?;
+    await_status(receiver, ReceiverStatus::autosurvey, "auto-survey")?;
     if !wait {
         println!("surveying; `status` follows it, `save --yes` once it holds");
         return Ok(true);
@@ -367,7 +373,7 @@ pub(crate) fn survey<P: Port>(receiver: &mut Receiver<P>, send: bool, wait: bool
     let mut reported = start;
     loop {
         let status = receiver.status()?;
-        if settled_hold(status.status) {
+        if settled_hold(status.receiver_status) {
             print_hold(&status);
             return keep(receiver);
         }
@@ -379,8 +385,8 @@ pub(crate) fn survey<P: Port>(receiver: &mut Receiver<P>, send: bool, wait: bool
             println!(
                 "{} min: {}, surveying {}",
                 start.elapsed().as_secs() / 60,
-                status.status.mode(),
-                status.status.surveying()
+                status.receiver_status.fix().shown(),
+                status.receiver_status.autosurvey()
             );
         }
     }
@@ -389,7 +395,7 @@ pub(crate) fn survey<P: Port>(receiver: &mut Receiver<P>, send: bool, wait: bool
 /// The receiver's time of a message, as UTC: GPS time less GPS-UTC when
 /// it keeps GPS time; none until it has decoded GPS-UTC.
 fn receiver_utc(status: &PositionStatus) -> Option<jiff::Timestamp> {
-    let t = status.time;
+    let t = status.date_time;
     let civil = jiff::civil::DateTime::new(
         i16::try_from(t.year).ok()?,
         i8::try_from(t.month).ok()?,
@@ -397,14 +403,14 @@ fn receiver_utc(status: &PositionStatus) -> Option<jiff::Timestamp> {
         i8::try_from(t.hour).ok()?,
         i8::try_from(t.minute).ok()?,
         i8::try_from(t.second).ok()?,
-        i32::try_from(t.fraction.0).ok()?,
+        i32::try_from(status.fraction.0).ok()?,
     )
     .ok()?;
     let time = jiff::tz::TimeZone::UTC.to_timestamp(civil).ok()?;
-    if status.utc.utc() {
+    if status.time_mode.time_base() == TimeBase::Utc {
         return Some(time);
     }
-    time.checked_sub(jiff::SignedDuration::from_secs(i64::from(status.utc.offset()?))).ok()
+    time.checked_sub(jiff::SignedDuration::from_secs(i64::from(utc_offset(status.time_mode)?.0))).ok()
 }
 
 /// The receiver's time of a message less the host's, seconds; the message
@@ -413,64 +419,66 @@ fn receiver_less_host(status: &PositionStatus) -> Option<f64> {
     Some(receiver_utc(status)?.duration_since(jiff::Timestamp::now()).as_secs_f64())
 }
 
-fn describe(status: &PositionStatus, traim: &TraimStatus) -> String {
-    let s = status.status;
+fn describe(status: &PositionStatus, traim: &TimeRaimStatus) -> String {
+    let s = status.receiver_status;
     let mut lines = Vec::new();
-    let t = status.time;
+    let t = status.date_time;
     let clock = receiver_less_host(status)
         .map_or_else(|| "?".to_owned(), |seconds| format!("{:+.0} ms", seconds * MILLISECONDS_PER_SECOND));
-    let scale = if status.utc.utc() { "UTC" } else { "GPS" };
     lines.push(format!(
-        "time      {:04}-{:02}-{:02} {:02}:{:02}:{:02} {scale}; receiver less host at receipt {clock}",
-        t.year, t.month, t.day, t.hour, t.minute, t.second
+        "time      {:04}-{:02}-{:02} {:02}:{:02}:{:02} {}; receiver less host at receipt {clock}",
+        t.year,
+        t.month,
+        t.day,
+        t.hour,
+        t.minute,
+        t.second,
+        status.time_mode.time_base().shown()
     ));
     lines.push(format!(
         "mode      {}, {}{}{}",
-        s.mode(),
+        s.fix().shown(),
         if s.position_lock() { "position lock" } else { "no position lock" },
-        if s.surveying() { ", auto-survey" } else { "" },
+        if s.autosurvey() { ", auto-survey" } else { "" },
         if s.cold_start() { ", cold start" } else { "" },
     ));
     lines.push(format!(
         "antenna   {}{}",
-        s.antenna(),
-        if s.insufficient_satellites() { "; insufficient visible satellites" } else { "" }
+        s.antenna().shown(),
+        if s.insufficient_visible_satellites() { "; insufficient visible satellites" } else { "" }
     ));
     lines.push(format!(
         "sats      {} visible, {} tracked, {} for time, {} for position, DOP {:.1}{}",
         status.visible,
         status.tracked,
-        status.used_for_time(),
-        status.used_for_position(),
+        used_for_time(status),
+        used_for_position(status),
         f64::from(status.dop.0) * DOP_PER_TENTH,
-        if s.narrow_band() { ", narrow band" } else { "" }
+        if s.narrow_band_tracking() { ", narrow band" } else { "" }
     ));
-    let removed = traim.removed_svids();
+    let removed = satellites(traim.removed);
     lines.push(format!(
         "traim     {}, {}, accuracy {} ns, sawtooth {} ns, removed {}",
-        traim.solution,
-        traim.detection,
-        traim.accuracy.0,
+        traim.solution.shown(),
+        traim.status.shown(),
+        traim.sigma.0,
         traim.sawtooth.0,
         if removed.is_empty() { "none".to_owned() } else { format!("{removed:?}") }
     ));
-    lines.push(format!(
-        "pulse     {}, on {}",
-        if traim.pulse_gps { "GPS" } else { "UTC" },
-        if traim.pulse_on { "yes" } else { "NO" }
-    ));
+    lines.push(format!("pulse     {}, on {}", traim.pulse_sync.shown(), traim.pulse.shown()));
     let outside = |in_range: bool| if in_range { "" } else { " (outside the manual's range)" };
     lines.push(format!(
         "clock     bias {} ns, oscillator offset {} Hz{}, temperature {:.1} C{}",
         status.clock_bias.0,
-        status.oscillator_offset_hz,
-        outside(status.oscillator_offset_in_range()),
-        f64::from(status.oscillator_temperature) / HALF_DEGREES_PER_DEGREE,
-        outside(status.temperature_in_range()),
+        status.oscillator_offset.0,
+        outside(oscillator_offset_in_range(status)),
+        f64::from(status.oscillator_temperature.0) / HALF_DEGREES_PER_DEGREE,
+        outside(temperature_in_range(status)),
     ));
     lines.push(format!(
         "utc       offset {}",
-        status.utc.offset().map_or_else(|| "not decoded".to_owned(), |seconds| format!("{seconds} s"))
+        utc_offset(status.time_mode)
+            .map_or_else(|| "not decoded".to_owned(), |seconds| format!("{} s", seconds.0))
     ));
     lines.join("\n")
 }
@@ -479,7 +487,7 @@ fn describe(status: &PositionStatus, traim: &TraimStatus) -> String {
 pub(crate) fn status<P: Port>(receiver: &mut Receiver<P>) -> Result<bool> {
     let (status, traim) = receiver.status_and_traim()?;
     println!("{}", describe(&status, &traim));
-    Ok(status.status.holding() && traim.solution == TraimSolution::Ok)
+    Ok(holding(status.receiver_status) && traim.solution == Coded::Known(RaimSolution::Ok))
 }
 
 /// `watch`: a line a second, flagging the hold lost or regained, a Time
@@ -490,32 +498,33 @@ pub(crate) fn watch<P: Port>(receiver: &mut Receiver<P>, count: Option<u64>) -> 
     let mut ok = true;
     while count.is_none_or(|n| seen < n) {
         let (status, traim) = receiver.status_and_traim()?;
-        let s = status.status;
-        let t = status.time;
+        let s = status.receiver_status;
+        let held = holding(s);
+        let t = status.date_time;
         let mut flags = Vec::new();
-        if last_holding.is_some_and(|was| was != s.holding()) {
-            flags.push(if s.holding() { "HOLD REGAINED" } else { "HOLD LOST" });
+        if last_holding.is_some_and(|was| was != held) {
+            flags.push(if held { "HOLD REGAINED" } else { "HOLD LOST" });
         }
-        if traim.solution == TraimSolution::Alarm {
+        if traim.solution == Coded::Known(RaimSolution::Alarm) {
             flags.push("TRAIM ALARM");
         }
-        if s.antenna() != crate::m12::Antenna::Ok {
+        if s.antenna() != AntennaSense::Ok {
             flags.push("ANTENNA");
         }
-        ok &= s.holding() && flags.is_empty();
-        last_holding = Some(s.holding());
+        ok &= held && flags.is_empty();
+        last_holding = Some(held);
         println!(
             "{:02}:{:02}:{:02} {} lock {} sats {}/{} time {} traim {} acc {} ns saw {:+} ns{}",
             t.hour,
             t.minute,
             t.second,
-            s.mode(),
+            s.fix().shown(),
             u8::from(s.position_lock()),
             status.tracked,
             status.visible,
-            status.used_for_time(),
-            traim.solution,
-            traim.accuracy.0,
+            used_for_time(&status),
+            traim.solution.shown(),
+            traim.sigma.0,
             traim.sawtooth.0,
             flags.iter().fold(String::new(), |line, flag| line + " " + flag)
         );
@@ -536,7 +545,18 @@ pub(crate) fn configured_position(config: Option<&crate::config::Config>) -> Res
 mod tests {
     use std::collections::HashMap;
 
-    use smartclock_gps::units::{Centimeters, MilliArcSeconds};
+    use gps_types::units::{Centimeters, HundredNanoseconds, MilliArcSeconds, Nanoseconds};
+    use motorola_oncore::framing::MessageId;
+    use motorola_oncore::m12::message::{
+        GB_COMBINED_TIME, GC_PULSE_CONTROL, GD_POSITION_CONTROL, GE_TIME_RAIM_SELECT, GF_TIME_RAIM_ALARM,
+        HA_POSITION_STATUS, HN_TIME_RAIM, SM_SAVE_CONFIGURATION,
+    };
+    use motorola_oncore::m12::setting::{CableDelay, PositionControl, PulseOffset, Setting, TimeRaimAlarm};
+    use motorola_oncore::m12::status::{PositionStatus, TimeModeStatus};
+    use motorola_oncore::message::{
+        AG_MASK_ANGLE, AQ_ATMOSPHERIC_CORRECTION, AS_HOLD_POSITION, AW_TIME_MODE, AY_PULSE_OFFSET,
+        AZ_CABLE_DELAY, CF_SET_TO_DEFAULTS,
+    };
 
     use super::{
         Duration, InternalDelay, Position, Receiver, Settings, SettingsTable, Wanted, check, dump,
@@ -544,8 +564,6 @@ mod tests {
     };
     use crate::events::Events;
     use crate::m12::tests::{GPS_LESS_UTC_S, GPS_PARAMETERS, HELD_STATUS, ha_data};
-    use crate::m12::{AG, AQ, AS, AW, AY, AZ, CF, GB, GC, GD, GE, GF, HA, HN, SM};
-    use crate::m12::{HoldPosition, PositionStatus, Setting, UtcParameters};
     use crate::receiver::fake::{FakePort, Fault};
 
     const SHORT: Duration = Duration::from_millis(200);
@@ -563,7 +581,22 @@ mod tests {
 
     /// `@@Gf` 29685, as one M12+ reads after a cold start: above the
     /// guide's 10,000 (p. 151).
-    const UNDEFINED_ALARM_LIMIT: [u8; 2] = [0x73, 0xF5];
+    const UNDEFINED_ALARM_LIMIT: u16 = 29_685;
+    /// A `@@Gf` other than [`wanted`]'s, in range.
+    const OTHER_ALARM_LIMIT: HundredNanoseconds = HundredNanoseconds(7);
+    /// A `@@Ay` other than [`wanted`]'s.
+    const OTHER_PULSE_OFFSET: Nanoseconds<u32> = Nanoseconds(0);
+    /// A `@@Az` other than [`wanted`]'s.
+    const OTHER_CABLE_DELAY: Nanoseconds<u32> = Nanoseconds(0);
+
+    /// A setting's data, as the receiver answers with it.
+    fn data<S: Setting>(setting: &S) -> Vec<u8> {
+        setting.to_data().as_ref().to_vec()
+    }
+
+    fn other_pulse_offset() -> Vec<u8> {
+        data(&PulseOffset::new(OTHER_PULSE_OFFSET).expect("in range"))
+    }
 
     fn settings() -> Settings {
         let text = r#"
@@ -584,40 +617,37 @@ mod tests {
         settings().wanted(internal()).expect("valid")
     }
 
-    fn values(w: &Wanted) -> HashMap<smartclock_gps::oncore::MessageId, Vec<u8>> {
+    fn values(w: &Wanted) -> HashMap<MessageId, Vec<u8>> {
         HashMap::from([
-            (AY, w.pulse_offset.encode()),
-            (AZ, w.cable_delays.total().encode()),
-            (AW, w.time_mode.encode()),
-            (AG, w.mask_angle.encode()),
-            (AQ, w.atmospheric_correction.encode()),
-            (GC, w.pulse_control.encode()),
-            (GE, w.traim.encode()),
-            (GF, w.traim_alarm_limit.encode()),
-            (GD, vec![0]),
-            (AS, HoldPosition(HELD).encode()),
+            (AY_PULSE_OFFSET, data(&w.pulse_offset)),
+            (AZ_CABLE_DELAY, data(&w.cable_delays.total())),
+            (AW_TIME_MODE, data(&w.time_mode)),
+            (AG_MASK_ANGLE, data(&w.mask_angle)),
+            (AQ_ATMOSPHERIC_CORRECTION, data(&w.atmospheric_correction)),
+            (GC_PULSE_CONTROL, data(&w.pulse_control)),
+            (GE_TIME_RAIM_SELECT, data(&w.traim)),
+            (GF_TIME_RAIM_ALARM, data(&w.traim_alarm_limit)),
+            (GD_POSITION_CONTROL, data(&PositionControl::ThreeDimensional)),
+            (AS_HOLD_POSITION, data(&HELD.hold().expect("in range"))),
         ])
     }
 
-    fn receiver(
-        values: HashMap<smartclock_gps::oncore::MessageId, Vec<u8>>,
-        holding: bool,
-    ) -> Receiver<FakePort> {
+    fn receiver(values: HashMap<MessageId, Vec<u8>>, holding: bool) -> Receiver<FakePort> {
         logging_receiver(values, holding, Events::none(), None)
     }
 
     fn logging_receiver(
-        values: HashMap<smartclock_gps::oncore::MessageId, Vec<u8>>,
+        values: HashMap<MessageId, Vec<u8>>,
         holding: bool,
         events: Events,
-        fault: Option<(smartclock_gps::oncore::MessageId, Fault)>,
+        fault: Option<(MessageId, Fault)>,
     ) -> Receiver<FakePort> {
         let mut port = FakePort::new(values, holding, HELD);
         port.fault = fault;
         Receiver::new(port, events).with_timeout(SHORT)
     }
 
-    fn m12(values: HashMap<smartclock_gps::oncore::MessageId, Vec<u8>>, holding: bool) -> Receiver<FakePort> {
+    fn m12(values: HashMap<MessageId, Vec<u8>>, holding: bool) -> Receiver<FakePort> {
         Receiver::new(FakePort::m12(values, holding, HELD), Events::none()).with_timeout(SHORT)
     }
 
@@ -625,32 +655,42 @@ mod tests {
     fn an_m12_is_polled_and_not_saved() {
         let w = wanted();
         let mut v = values(&w);
-        v.insert(AY, vec![0, 0, 0, 0]);
+        v.insert(AY_PULSE_OFFSET, other_pulse_offset());
         let mut r = m12(v, true);
         assert!(set(&mut r, &w, true, false).expect("runs"));
-        assert_eq!(r.port().commands, [AY]);
+        assert_eq!(r.port().commands, [AY_PULSE_OFFSET]);
         assert!(check(&mut r, &w, Some(HELD)).expect("runs"));
         assert!(status(&mut r).expect("runs"));
         assert!(watch(&mut r, Some(2)).expect("runs"));
         assert!(!save(&mut r).expect("runs"));
-        assert_eq!(r.port().commands, [AY]);
+        assert_eq!(r.port().commands, [AY_PULSE_OFFSET]);
     }
 
     #[test]
     fn reset_sets_defaults_the_date_the_streams_then_what_differs() {
         let w = wanted();
         let mut v = values(&w);
-        v.insert(AY, vec![0, 0, 0, 0]);
+        v.insert(AY_PULSE_OFFSET, other_pulse_offset());
         let mut r = m12(v.clone(), true);
         assert!(set(&mut r, &w, false, true).expect("runs"));
         assert!(r.port().commands.is_empty());
         assert!(set(&mut r, &w, true, true).expect("runs"));
-        assert_eq!(r.port().commands, [CF, GB, AY]);
+        assert_eq!(r.port().commands, [CF_SET_TO_DEFAULTS, GB_COMBINED_TIME, AY_PULSE_OFFSET]);
         let mut ssr = receiver(v, true);
         assert!(set(&mut ssr, &w, false, true).expect("runs"));
         assert!(ssr.port().commands.is_empty());
         assert!(set(&mut ssr, &w, true, true).expect("runs"));
-        assert_eq!(ssr.port().commands, [CF, GB, HA, HN, AY, SM]);
+        assert_eq!(
+            ssr.port().commands,
+            [
+                CF_SET_TO_DEFAULTS,
+                GB_COMBINED_TIME,
+                HA_POSITION_STATUS,
+                HN_TIME_RAIM,
+                AY_PULSE_OFFSET,
+                SM_SAVE_CONFIGURATION
+            ]
+        );
         assert!(ssr.port().saved);
         assert!(status(&mut ssr).is_ok(), "streams again");
     }
@@ -675,7 +715,7 @@ mod tests {
             Position { latitude: MilliArcSeconds(1), longitude: MilliArcSeconds(2), height: Centimeters(3) };
         let mut r = m12(values(&wanted()), false);
         assert!(position_set(&mut r, target, true).expect("runs"));
-        assert_eq!(r.port().commands, [GD, AS, GD]);
+        assert_eq!(r.port().commands, [GD_POSITION_CONTROL, AS_HOLD_POSITION, GD_POSITION_CONTROL]);
         assert!(r.port().holding);
     }
 
@@ -689,7 +729,7 @@ mod tests {
     fn check_fails_on_a_difference_on_no_hold_or_another_position() {
         let w = wanted();
         let mut v = values(&w);
-        v.insert(AZ, vec![0, 0, 0, 0]);
+        v.insert(AZ_CABLE_DELAY, data(&CableDelay::new(OTHER_CABLE_DELAY).expect("in range")));
         assert!(!check(&mut receiver(v, true), &w, None).expect("runs"));
         assert!(!check(&mut receiver(values(&w), false), &w, None).expect("runs"));
         let elsewhere = Position { height: Centimeters(0), ..HELD };
@@ -700,7 +740,7 @@ mod tests {
     fn set_without_yes_changes_nothing() {
         let w = wanted();
         let mut v = values(&w);
-        v.insert(AY, vec![0, 0, 0, 0]);
+        v.insert(AY_PULSE_OFFSET, other_pulse_offset());
         let mut r = receiver(v, true);
         assert!(set(&mut r, &w, false, false).expect("runs"));
         assert!(r.port().commands.is_empty());
@@ -710,11 +750,11 @@ mod tests {
     fn set_sends_only_what_differs_then_saves() {
         let w = wanted();
         let mut v = values(&w);
-        v.insert(AY, vec![0, 0, 0, 0]);
-        v.insert(GF, vec![0, 7]);
+        v.insert(AY_PULSE_OFFSET, other_pulse_offset());
+        v.insert(GF_TIME_RAIM_ALARM, data(&TimeRaimAlarm::new(OTHER_ALARM_LIMIT).expect("in range")));
         let mut r = receiver(v, true);
         assert!(set(&mut r, &w, true, false).expect("runs"));
-        assert_eq!(r.port().commands, [AY, GF, SM]);
+        assert_eq!(r.port().commands, [AY_PULSE_OFFSET, GF_TIME_RAIM_ALARM, SM_SAVE_CONFIGURATION]);
         assert!(r.port().saved);
     }
 
@@ -722,12 +762,12 @@ mod tests {
     fn set_overwrites_a_value_the_guide_does_not_define() {
         let w = wanted();
         let mut v = values(&w);
-        v.insert(GF, UNDEFINED_ALARM_LIMIT.to_vec());
+        v.insert(GF_TIME_RAIM_ALARM, UNDEFINED_ALARM_LIMIT.to_be_bytes().to_vec());
         let mut r = receiver(v.clone(), true);
         assert!(!check(&mut r, &w, None).expect("runs"));
         assert!(r.port().commands.is_empty());
         assert!(set(&mut r, &w, true, false).expect("runs"));
-        assert_eq!(r.port().commands, [GF, SM]);
+        assert_eq!(r.port().commands, [GF_TIME_RAIM_ALARM, SM_SAVE_CONFIGURATION]);
         assert!(check(&mut r, &w, None).expect("runs"));
     }
 
@@ -743,10 +783,11 @@ mod tests {
     fn a_command_without_an_answer_is_logged() {
         let w = wanted();
         let mut v = values(&w);
-        v.insert(AY, vec![0, 0, 0, 0]);
+        v.insert(AY_PULSE_OFFSET, other_pulse_offset());
         let dir = std::env::temp_dir().join(format!("cns-commands-{}", std::process::id()));
         let path = dir.join("events.log");
-        let mut r = logging_receiver(v, true, Events::to_file(path.clone()), Some((AY, Fault::Silent)));
+        let mut r =
+            logging_receiver(v, true, Events::to_file(path.clone()), Some((AY_PULSE_OFFSET, Fault::Silent)));
         assert!(set(&mut r, &w, true, false).is_err());
         let text = std::fs::read_to_string(&path).expect("reads");
         assert!(text.contains("@@Ay") && text.contains("FAILED"), "{text}");
@@ -760,7 +801,10 @@ mod tests {
             Position { latitude: MilliArcSeconds(1), longitude: MilliArcSeconds(2), height: Centimeters(3) };
         let mut r = receiver(values(&w), false);
         assert!(position_set(&mut r, target, true).expect("runs"));
-        assert_eq!(r.port().commands, [GD, AS, GD, SM]);
+        assert_eq!(
+            r.port().commands,
+            [GD_POSITION_CONTROL, AS_HOLD_POSITION, GD_POSITION_CONTROL, SM_SAVE_CONFIGURATION]
+        );
         assert_eq!(r.port().held, target);
         assert!(r.port().holding);
     }
@@ -769,9 +813,14 @@ mod tests {
     #[test]
     fn position_set_failing_leaves_it_holding() {
         let target = Position { height: Centimeters(0), ..HELD };
-        let mut r = logging_receiver(values(&wanted()), true, Events::none(), Some((AS, Fault::Refuse)));
+        let mut r = logging_receiver(
+            values(&wanted()),
+            true,
+            Events::none(),
+            Some((AS_HOLD_POSITION, Fault::Refuse)),
+        );
         assert!(position_set(&mut r, target, true).is_err());
-        assert_eq!(r.port().commands, [GD, AS, GD]);
+        assert_eq!(r.port().commands, [GD_POSITION_CONTROL, AS_HOLD_POSITION, GD_POSITION_CONTROL]);
         assert!(r.port().holding);
         assert_eq!(r.port().held, HELD);
         assert!(!r.port().saved);
@@ -781,14 +830,15 @@ mod tests {
     fn survey_starts_and_shows_in_the_status() {
         let mut r = receiver(values(&wanted()), true);
         assert!(survey(&mut r, true, false).expect("runs"));
-        assert_eq!(r.port().commands, [GD]);
+        assert_eq!(r.port().commands, [GD_POSITION_CONTROL]);
         assert!(r.port().surveying);
     }
 
     #[test]
     fn gps_time_is_converted_to_utc() {
-        let utc = PositionStatus::decode(&ha_data(HELD_STATUS, HELD)).expect("decodes");
-        let gps = PositionStatus { utc: UtcParameters(GPS_PARAMETERS), ..utc.clone() };
+        let utc = PositionStatus::decode_data(&ha_data(HELD_STATUS, HELD)).expect("decodes");
+        let mut gps = utc;
+        gps.time_mode = TimeModeStatus(GPS_PARAMETERS);
         let offset = jiff::SignedDuration::from_secs(i64::from(GPS_LESS_UTC_S));
         assert_eq!(receiver_utc(&gps), receiver_utc(&utc).map(|time| time - offset));
     }
