@@ -86,7 +86,8 @@ Exit status: 0 as wanted, 1 a difference or fault, 2 an error.
 
 Nothing that changes the receiver is sent without `--yes`; each command
 sent is appended to `events` with its UTC time and its answer, or why
-none.  No position is printed or logged: only distances between two.
+none.  The config's position is checked against `@@As`'s range when it
+is read.  No position is printed or logged: only distances between two.
 Height is above the WGS 84 ellipsoid (`@@As` type 0).
 
 ## The receiver
