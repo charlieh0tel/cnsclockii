@@ -886,7 +886,7 @@ pub(crate) mod tests {
         Centimeters, CombinedTime, GC, GD, GE, GF, GmtOffset, HA_LENGTH, HN_LENGTH, HoldPosition,
         HundredNanoseconds, MAX_FRAME, MaskAngle, MessageId, MilliArcSeconds, Nanoseconds, OVERHEAD,
         Position, PositionControl, PositionStatus, PulseControl, PulseOffset, ReceiverStatus, Setting,
-        TimeMode, Traim, TraimAlarmLimit, TraimSolution, TraimStatus, Writer, receiver_id,
+        TimeMode, Traim, TraimAlarmLimit, TraimSolution, TraimStatus, UTC_MODE, Writer, receiver_id,
     };
 
     fn frame(id: MessageId, data: &[u8]) -> Vec<u8> {
@@ -959,6 +959,15 @@ pub(crate) mod tests {
         assert_eq!(format!("{position:?} {position}"), "Position(withheld) (position withheld)");
     }
 
+    /// `@@Ha` receiver status: position hold with position lock.
+    pub(crate) const HELD_STATUS: u16 = 0x8020;
+    /// GPS less UTC in [`ha_data`]'s UTC parameters.
+    pub(crate) const GPS_LESS_UTC_S: i8 = 18;
+    /// UTC mode, offset decoded, [`GPS_LESS_UTC_S`].
+    const UTC_PARAMETERS: u8 = 0b1101_0010;
+    /// GPS mode, offset decoded, [`GPS_LESS_UTC_S`].
+    pub(crate) const GPS_PARAMETERS: u8 = UTC_PARAMETERS & !UTC_MODE;
+
     pub(crate) fn ha_data(status: u16, position: Position) -> Vec<u8> {
         let mut w = Writer::default();
         w.u8(12).u8(5).u16(2026).u8(3).u8(15).u8(20).u32(0);
@@ -970,7 +979,7 @@ pub(crate) mod tests {
         for svid in 1..=12_u8 {
             w.u8(svid).u8(8).u8(40).u8(0).u16(if svid <= 9 { CHANNEL_USED_FOR_TIME } else { 0 });
         }
-        w.u16(status).u16(0).u16(0xFFF4).u32(12_345).u16(83).u8(0b1101_0010).u8(0).u8(0).u8(0);
+        w.u16(status).u16(0).u16(0xFFF4).u32(12_345).u16(83).u8(UTC_PARAMETERS).u8(0).u8(0).u8(0);
         for _ in 0..6 {
             w.u8(b' ');
         }

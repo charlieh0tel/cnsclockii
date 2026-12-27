@@ -370,9 +370,9 @@ pub(crate) fn survey<P: Port>(receiver: &mut Receiver<P>, send: bool, wait: bool
     }
 }
 
-/// The receiver's time of a message less the host's, seconds; the message
-/// comes after its second, so the receiver reads early by the delay.
-fn receiver_less_host(status: &PositionStatus) -> Option<f64> {
+/// The receiver's time of a message, as UTC: GPS time less GPS-UTC when
+/// it keeps GPS time; none until it has decoded GPS-UTC.
+fn receiver_utc(status: &PositionStatus) -> Option<jiff::Timestamp> {
     let t = status.time;
     let civil = jiff::civil::DateTime::new(
         i16::try_from(t.year).ok()?,
@@ -384,9 +384,17 @@ fn receiver_less_host(status: &PositionStatus) -> Option<f64> {
         i32::try_from(t.fraction.0).ok()?,
     )
     .ok()?;
-    let receiver = jiff::tz::TimeZone::UTC.to_timestamp(civil).ok()?;
-    let span = receiver.duration_since(jiff::Timestamp::now());
-    Some(span.as_secs_f64())
+    let time = jiff::tz::TimeZone::UTC.to_timestamp(civil).ok()?;
+    if status.utc.utc() {
+        return Some(time);
+    }
+    time.checked_sub(jiff::SignedDuration::from_secs(i64::from(status.utc.offset()?))).ok()
+}
+
+/// The receiver's time of a message less the host's, seconds; the message
+/// comes after its second, so the receiver reads early by the delay.
+fn receiver_less_host(status: &PositionStatus) -> Option<f64> {
+    Some(receiver_utc(status)?.duration_since(jiff::Timestamp::now()).as_secs_f64())
 }
 
 fn describe(status: &PositionStatus, traim: &TraimStatus) -> String {
@@ -516,11 +524,12 @@ mod tests {
 
     use super::{
         Duration, InternalDelay, Position, Receiver, Settings, SettingsTable, Wanted, check, dump,
-        position_set, position_show, save, set, status, survey, watch,
+        position_set, position_show, receiver_utc, save, set, status, survey, watch,
     };
     use crate::events::Events;
+    use crate::m12::tests::{GPS_LESS_UTC_S, GPS_PARAMETERS, HELD_STATUS, ha_data};
     use crate::m12::{AG, AQ, AS, AW, AY, AZ, CF, GB, GC, GD, GE, GF, HA, HN, SM};
-    use crate::m12::{HoldPosition, Setting};
+    use crate::m12::{HoldPosition, PositionStatus, Setting, UtcParameters};
     use crate::receiver::fake::{FakePort, Fault};
 
     const SHORT: Duration = Duration::from_millis(200);
@@ -750,6 +759,14 @@ mod tests {
         assert!(survey(&mut r, true, false).expect("runs"));
         assert_eq!(r.port().commands, [GD]);
         assert!(r.port().surveying);
+    }
+
+    #[test]
+    fn gps_time_is_converted_to_utc() {
+        let utc = PositionStatus::decode(&ha_data(HELD_STATUS, HELD)).expect("decodes");
+        let gps = PositionStatus { utc: UtcParameters(GPS_PARAMETERS), ..utc.clone() };
+        let offset = jiff::SignedDuration::from_secs(i64::from(GPS_LESS_UTC_S));
+        assert_eq!(receiver_utc(&gps), receiver_utc(&utc).map(|time| time - offset));
     }
 
     #[test]
