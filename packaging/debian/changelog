@@ -6,4 +6,4 @@ cnsclockii (0.1.0-1) unstable; urgency=low
   * Tested on two CNS Clock IIs: a Rev M with an SSR-M8F+ (FW V3.54),
     and a Rev E with a Motorola M12+ timing receiver (P273T12T17).
 
- -- Christopher Hoover <ch@murgatroid.com>  Mon, 28 Dec 2026 21:48:17 -0800
+ -- Christopher Hoover <ch@murgatroid.com>  Mon, 28 Dec 2026 22:18:10 -0800
