@@ -1,5 +1,5 @@
 [package]
-name = "cns"
+name = "cnsclockii"
 version = "0.1.0"
 license = "GPL-3.0-only"
 description = "Check, set and hold the CNS Clock II's GPS receiver"

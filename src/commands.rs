@@ -182,7 +182,7 @@ fn reset<P: Port>(receiver: &mut Receiver<P>, send: bool) -> Result<()> {
         streams.iter().filter(|&&id| Stream::of(id).is_none()).map(ToString::to_string).collect();
     ensure!(
         unknown.is_empty(),
-        "--reset: it streams {}, which cns cannot stream again; nothing sent",
+        "--reset: it streams {}, which cnsclockii cannot stream again; nothing sent",
         unknown.join(", ")
     );
     let restored: Vec<String> = streams.iter().map(ToString::to_string).collect();
@@ -812,7 +812,7 @@ mod tests {
         let w = wanted();
         let mut v = values(&w);
         v.insert(AY_PULSE_OFFSET, other_pulse_offset());
-        let dir = std::env::temp_dir().join(format!("cns-commands-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("cnsclockii-commands-{}", std::process::id()));
         let path = dir.join("events.log");
         let mut r =
             logging_receiver(v, true, Events::to_file(path.clone()), Some((AY_PULSE_OFFSET, Fault::Silent)));
