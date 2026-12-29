@@ -72,6 +72,10 @@ without a config.
 
 ## Commands
 
+`--version` names the build: `x.y.z` from a clean tree on the tag
+`vx.y.z`, else `x.y.z-0~git<commits>.g<commit>`, `+dirty` if the tree
+had changes (`build.rs`).
+
 | Command | Does |
 | ------- | ---- |
 | `check` | each setting against the config, `@@Ha`'s hold (says when no satellite is tracked), and `@@As` against `[position]` if given; exit 1 on a difference |
