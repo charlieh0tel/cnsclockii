@@ -74,12 +74,12 @@ without a config.
 
 | Command | Does |
 | ------- | ---- |
-| `check` | each setting against the config, `@@Ha`'s hold, and `@@As` against `[position]` if given; exit 1 on a difference |
+| `check` | each setting against the config, `@@Ha`'s hold (says when no satellite is tracked), and `@@As` against `[position]` if given; exit 1 on a difference |
 | `set [--reset] [--yes]` | the commands for each setting that differs, or reads a value the guide does not define; `--yes` sends them, checks each answer and, if any was sent or after `--reset`, saves (`@@Sm` 1); `--reset` first sends `@@Cf` and `@@Gb`, and on an SSR-M8 streams again what it streamed |
 | `dump` | the receiver's settings as `[settings]`; needs the config to split `@@Az` |
 | `save [--yes]` | `@@Sm` 1; exit 1 on a receiver without it |
 | `position show` | distances between `@@As`, the held position and `[position]` |
-| `position set (--latitude D --longitude D --height M \| --from-config) [--yes]` | `@@Gd` 0, `@@As`, `@@Gd` 1, waits for the hold, saves; `@@Gd` 1 is sent even if `@@As` fails |
+| `position set (--latitude D --longitude D --height M \| --from-config) [--yes]` | `@@Gd` 0, `@@As`, `@@Gd` 1, waits 30 s for the hold, saves; `@@Gd` 1 is sent even if `@@As` fails; with no satellite tracked, `@@Ha` shows acquiring, held or not, so it saves, says so and exits 1 |
 | `survey [--yes] [--wait]` | `@@Gd` 3, waits for `@@Ha` to show the auto-survey (10,000 fixes, about 2.8 h) ending in hold; `--wait` follows it and saves |
 | `status` | fix, satellites, antenna, Time RAIM, clock and time from one `@@Ha` and `@@Hn`; the receiver's time against the host's, both as UTC |
 | `watch [--count N]` | a line a second; flags the hold lost or regained, a Time RAIM alarm, an antenna fault |

@@ -24,7 +24,6 @@ use crate::m12::{
 use crate::receiver::{Kind, Port, Receiver, ReceiverError, Stream};
 
 /// How long a mode set with `@@Gd` may take to show in `@@Ha`.
-const MODE_TIMEOUT: Duration = Duration::from_secs(30);
 /// An auto-survey's 10,000 fixes take slightly over 2.5 h (p. 13); this
 /// allows for lost fixes.
 const SURVEY_TIMEOUT: Duration = Duration::from_secs(4 * 3600);
@@ -119,7 +118,11 @@ fn print_offset(what: &str, a: Position, b: Position) {
 fn print_hold(status: &PositionStatus) {
     let s = status.receiver_status;
     let lock = if s.position_lock() { "position lock" } else { "no position lock" };
-    let verdict = if holding(s) { "ok" } else { "NOT HOLDING" };
+    let verdict = match (holding(s), status.tracked) {
+        (true, _) => "ok",
+        (false, 0) => "NOT HOLDING: no satellites tracked",
+        (false, _) => "NOT HOLDING",
+    };
     println!("@@Ha {}, {lock}: {verdict}", s.fix().shown());
 }
 
@@ -316,7 +319,17 @@ pub(crate) fn position_set<P: Port>(
     let on = receiver.set(&PositionControl::PositionHold);
     placed?;
     on?;
-    let status = await_status(receiver, settled_hold, "position hold")?;
+    let status = match await_status(receiver, settled_hold)? {
+        Waited::Reached(status) => status,
+        // With none tracked a receiver shows acquiring, held or not.
+        Waited::TimedOut(status) if status.tracked == 0 => {
+            print_hold(&status);
+            println!("@@Gd answered position hold: it holds once it tracks satellites");
+            keep(receiver)?;
+            return Ok(false);
+        }
+        Waited::TimedOut(status) => bail!(no_status(receiver, "position hold", &status)),
+    };
     print_hold(&status);
     print_offset("held position from @@As", status.unfiltered.into(), position);
     keep(receiver)
@@ -334,22 +347,35 @@ fn settled_hold(status: ReceiverStatus) -> bool {
     holding(status) && !status.autosurvey()
 }
 
-/// The first `@@Ha` whose status is `wanted`, within [`MODE_TIMEOUT`].
+/// What [`await_status`] ended with: an `@@Ha`.
+#[derive(Debug)]
+enum Waited {
+    /// The first whose status was the one wanted.
+    Reached(PositionStatus),
+    /// The last, at the receiver's mode timeout.
+    TimedOut(PositionStatus),
+}
+
+/// The first `@@Ha` whose status is `wanted`, or the last within the
+/// receiver's mode timeout.
 fn await_status<P: Port>(
     receiver: &mut Receiver<P>,
     wanted: impl Fn(ReceiverStatus) -> bool,
-    what: &str,
-) -> Result<PositionStatus> {
-    let deadline = Instant::now() + MODE_TIMEOUT;
+) -> Result<Waited> {
+    let deadline = Instant::now() + receiver.mode_timeout();
     loop {
         let status = receiver.status()?;
         if wanted(status.receiver_status) {
-            return Ok(status);
+            return Ok(Waited::Reached(status));
         }
         if Instant::now() >= deadline {
-            bail!("no {what} within {MODE_TIMEOUT:?}: {}", status.receiver_status.fix().shown());
+            return Ok(Waited::TimedOut(status));
         }
     }
+}
+
+fn no_status<P: Port>(receiver: &Receiver<P>, what: &str, status: &PositionStatus) -> String {
+    format!("no {what} within {:?}: {}", receiver.mode_timeout(), status.receiver_status.fix().shown())
 }
 
 /// `survey`: start an auto-survey; with `wait`, follow it to the hold and save.
@@ -364,7 +390,9 @@ pub(crate) fn survey<P: Port>(receiver: &mut Receiver<P>, send: bool, wait: bool
     }
     // `@@Gd`'s answer is not trusted; see `position_set`.
     receiver.set(&PositionControl::AutoSurvey)?;
-    await_status(receiver, ReceiverStatus::autosurvey, "auto-survey")?;
+    if let Waited::TimedOut(status) = await_status(receiver, ReceiverStatus::autosurvey)? {
+        bail!(no_status(receiver, "auto-survey", &status));
+    }
     if !wait {
         println!("surveying; `status` follows it, `save --yes` once it holds");
         return Ok(true);
@@ -841,6 +869,23 @@ mod tests {
         gps.time_mode = TimeModeStatus(GPS_PARAMETERS);
         let offset = jiff::SignedDuration::from_secs(i64::from(GPS_LESS_UTC_S));
         assert_eq!(receiver_utc(&gps), receiver_utc(&utc).map(|time| time - offset));
+    }
+
+    /// No satellites: hold is set and saved, but not yet held.
+    #[test]
+    fn position_set_with_no_satellites_sets_hold_and_says_so() {
+        let w = wanted();
+        let target = Position { height: Centimeters(0), ..HELD };
+        let mut port = FakePort::new(values(&w), false, HELD);
+        port.sky = false;
+        let mut r = Receiver::new(port, Events::none()).with_timeout(SHORT);
+        assert!(!position_set(&mut r, target, true).expect("runs"));
+        assert_eq!(
+            r.port().commands,
+            [GD_POSITION_CONTROL, AS_HOLD_POSITION, GD_POSITION_CONTROL, SM_SAVE_CONFIGURATION]
+        );
+        assert!(r.port().holding);
+        assert_eq!(r.port().held, target);
     }
 
     #[test]

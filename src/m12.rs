@@ -463,13 +463,19 @@ pub(crate) mod tests {
 
     /// `@@Ha`'s data (pp. 157 to 160).
     pub(crate) fn ha_data(status: u16, position: Position) -> Vec<u8> {
+        ha_data_tracking(status, position, TRACKED, USED)
+    }
+
+    /// [`ha_data`] with `tracked` channels, the first `used` of them
+    /// used for time and position.
+    pub(crate) fn ha_data_tracking(status: u16, position: Position, tracked: u8, used: u8) -> Vec<u8> {
         let mut f = Fields::default();
         f.put([MONTH, DAY]).put(YEAR.to_be_bytes()).put([HOUR, MINUTE, SECOND]).put(0_u32.to_be_bytes());
         f.position(position).position(position);
         f.put(0_u16.to_be_bytes()).put(0_u16.to_be_bytes()).put(0_u16.to_be_bytes());
-        f.put(DOP_TENTHS.to_be_bytes()).put([VISIBLE, TRACKED]);
+        f.put(DOP_TENTHS.to_be_bytes()).put([VISIBLE, tracked]);
         for svid in 1..=CHANNELS {
-            let channel_status = if svid <= USED { CHANNEL_USED } else { 0 };
+            let channel_status = if svid <= used { CHANNEL_USED } else { 0 };
             f.put([svid, CHANNEL_MODE, SIGNAL, 0]).put(channel_status.to_be_bytes());
         }
         f.put(status.to_be_bytes()).put(0_u16.to_be_bytes()).put(CLOCK_BIAS_NS.to_be_bytes());

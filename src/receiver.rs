@@ -30,6 +30,8 @@ pub(crate) const ANSWER_TIMEOUT: Duration = Duration::from_secs(3);
 const READ_SIZE: usize = 256;
 /// `@@Ha` and `@@Hn` once a second, as streamed: each is new once a second.
 const POLL_EVERY: Duration = Duration::from_secs(1);
+/// How long a change of mode may take to show in `@@Ha`.
+const MODE_TIMEOUT: Duration = Duration::from_secs(30);
 /// `@@Ha`'s and `@@Hn`'s rate 1: once a second (M12+ guide, pp. 157, 167).
 const EVERY_SECOND: OutputRate = OutputRate::Every(Seconds(NonZeroU8::MIN));
 /// What a CNS Clock II streams that gps-wire frames for its length alone:
@@ -143,6 +145,7 @@ pub(crate) struct Receiver<P> {
     deframer: Deframer<M12_MAX_RESPONSE>,
     events: Events,
     timeout: Duration,
+    mode_timeout: Duration,
     /// From `@@Cj`, once asked.
     kind: Option<Kind>,
     last_poll: Option<Instant>,
@@ -156,18 +159,26 @@ impl<P: Port> Receiver<P> {
             deframer: Deframer::new(response_length),
             events,
             timeout: ANSWER_TIMEOUT,
+            mode_timeout: MODE_TIMEOUT,
             kind: None,
             last_poll: None,
             poll_every: POLL_EVERY,
         }
     }
 
-    /// A shorter timeout, and polls as fast as answered.
+    /// A shorter timeout, for answers and for a change of mode, and
+    /// polls as fast as answered.
     #[cfg(test)]
     pub(crate) fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        self.mode_timeout = timeout;
         self.poll_every = Duration::ZERO;
         self
+    }
+
+    /// How long [`Self::status`] may take to show a change of mode.
+    pub(crate) fn mode_timeout(&self) -> Duration {
+        self.mode_timeout
     }
 
     #[cfg(test)]
@@ -387,7 +398,7 @@ pub(crate) mod fake {
     use motorola_oncore::message::{AS_HOLD_POSITION, CF_SET_TO_DEFAULTS, CJ_RECEIVER_ID};
 
     use super::{EVERY_SECOND, Port, Stream, io};
-    use crate::m12::tests::{ha_data, hn_data};
+    use crate::m12::tests::{ha_data_tracking, hn_data};
     use crate::m12::{Position, frame};
 
     const HELD: u16 = 0x8020;
@@ -397,6 +408,12 @@ pub(crate) mod fake {
     const M12_HELD: u16 = 0x8400;
 
     const NAVIGATING: u16 = 0xE080;
+    /// Acquiring satellites (mode 011), what a receiver shows with none
+    /// tracked, in hold or not.
+    const ACQUIRING: u16 = 0x6000;
+    /// [`ha_data_tracking`]'s satellites in view of an open sky.
+    const TRACKED: u8 = 10;
+    const USED: u8 = 9;
     const SSR_M8_IDENTITY: &str = "COPYRIGHT 2021\r\nMODEL #    SSR-M8F+ X\r\n";
     const M12_IDENTITY: &str = "COPYRIGHT 1991-2004 MOTOROLA INC.\r\nMODEL #    P273T12T17\r\n";
     /// What pads `@@Cj`'s text to its length.
@@ -435,6 +452,8 @@ pub(crate) mod fake {
         pub(crate) commands: Vec<MessageId>,
         pub(crate) saved: bool,
         pub(crate) fault: Option<(MessageId, Fault)>,
+        /// Satellites in view; without, it tracks none.
+        pub(crate) sky: bool,
         /// An M12+: polled, no `@@Sm`.
         polled: bool,
         /// Streaming `@@Ha` and `@@Hn`: an SSR-M8's, until `@@Cf`.
@@ -453,6 +472,7 @@ pub(crate) mod fake {
                 commands: Vec::new(),
                 saved: false,
                 fault: None,
+                sky: true,
                 polled: false,
                 streams: true,
                 pending: Vec::new(),
@@ -465,13 +485,15 @@ pub(crate) mod fake {
 
         fn push_status(&mut self) {
             let status = match (self.holding, self.polled) {
+                _ if !self.sky => ACQUIRING,
                 _ if self.surveying => SURVEYING,
                 (true, true) => M12_HELD,
                 (true, false) => HELD,
                 (false, _) => NAVIGATING,
             };
             let held = self.held;
-            self.push(Stream::Status.id(), &ha_data(status, held));
+            let (tracked, used) = if self.sky { (TRACKED, USED) } else { (0, 0) };
+            self.push(Stream::Status.id(), &ha_data_tracking(status, held, tracked, used));
         }
 
         fn push_traim(&mut self) {
