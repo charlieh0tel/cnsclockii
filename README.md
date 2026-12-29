@@ -73,6 +73,27 @@ its USB serial number.  `--device` alone, with no `[[clock]]` of that
 device, runs only commands that need no settings; those also run
 without a config.
 
+## Install
+
+From the APT repository (github.com/charlieh0tel/apt-repo, "Adding the
+repository to a host") once cnsclockii is listed there:
+
+```sh
+sudo apt-get install cnsclockii
+```
+
+Or from this tree, with cargo-deb (`cargo install cargo-deb --version
+3.8.0 --locked`):
+
+```sh
+sudo dpkg -i "$(make -s deb | tail -1)"
+```
+
+`make deb` prints the package's path, under `target/debian/`.
+
+The package is `cnsclockii`: `/usr/bin/cnsclockii` and the README.
+Versions and releases: `RELEASING.md`.
+
 ## Commands
 
 `--version` names the build: `x.y.z` from a clean tree on the tag
