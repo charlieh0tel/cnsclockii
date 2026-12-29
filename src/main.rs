@@ -31,7 +31,7 @@ const BAUD: u32 = 9600;
 const PORT_READ_TIMEOUT: Duration = Duration::from_millis(200);
 
 #[derive(Debug, Parser)]
-#[command(version, about = "The CNS Clock II's GPS receiver: check, set and hold it")]
+#[command(version = env!("CNSCLOCKII_VERSION"), about = "The CNS Clock II's GPS receiver: check, set and hold it")]
 struct Cli {
     /// The private config (default: `$XDG_CONFIG_HOME/bench/cnsclockii.toml`, else
     /// `~/.config/bench/cnsclockii.toml`).
