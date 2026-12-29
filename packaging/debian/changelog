@@ -1,0 +1,8 @@
+cnsclockii (0.1.0-1) unstable; urgency=low
+
+  * First release.  cnsclockii checks, sets and holds the CNS Clock II's
+    GPS receiver, a Synergy SSR-M8F+ speaking Motorola M12+ binary:
+    check, set, dump, save, position, survey, status, watch and id.
+  * Tested on one CNS Clock II, Rev M, with an SSR-M8F+ (FW V3.54).
+
+ -- Christopher Hoover <ch@murgatroid.com>  Mon, 28 Dec 2026 21:48:17 -0800
