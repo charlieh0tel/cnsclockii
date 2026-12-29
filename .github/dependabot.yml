@@ -1,0 +1,9 @@
+# Actions only: moves the SHA pins in .github/workflows and their
+# version comments together.  deb-workflows@v1 is a moving tag and is
+# left alone.  Cargo advisories: audit.yml.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly

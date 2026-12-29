@@ -1,30 +1,58 @@
-# `make lint` and `make test`, as AGENTS.md has them run before each
-# commit, and the commit-msg check over every commit pushed.  The
-# toolchain comes from rust-toolchain.toml.
+# The shared rust-ci.yml (fmt, clippy, tests), `make lint`, and the
+# commit-msg check over every commit pushed.
 name: CI
 
 on:
   push:
+    branches: [main]
   pull_request:
 
 jobs:
   rust:
+    # charlieh0tel/deb-workflows, as smartclock and chronymon call it.
+    #
+    #   fmt-toolchain  empty: resolved from rust-toolchain.toml, like the
+    #                  build, rather than a nightly for rustfmt alone.
+    #   audit          off here; audit.yml runs it, on a schedule a
+    #                  called workflow cannot have.
+    #   check-args     --all-targets, or clippy never sees the tests.
+    #
+    # No build-deps: serialport is built without default features, so
+    # without libudev.
+    uses: charlieh0tel/deb-workflows/.github/workflows/rust-ci.yml@v1
+    with:
+      fmt-toolchain: ""
+      audit: false
+      check-args: "--all-targets"
+
+  lint:
+    # `make lint`: fmt and clippy as above, and the wildcard-import check
+    # clippy does not make.  The toolchain comes from
+    # rust-toolchain.toml.
     runs-on: ubuntu-latest
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v7
+      # The pin audit.yml carries.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - run: make lint
+
+  commit-messages:
+    # No commit credits an AI assistant (AGENTS.md): each commit's
+    # message and its author and committer through .githooks/commit-msg,
+    # for a commit made in a clone without the hook.
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 0
-      - name: Toolchain
-        run: rustup toolchain install
-      - name: Lint
-        run: make lint
-      - name: Tests
-        run: make test
-      - name: Commit messages
-        run: |
+      - run: |
           for commit in $(git rev-list HEAD); do
             git log -1 --format=%B "$commit" > "$RUNNER_TEMP/message"
             git log -1 --format='%an <%ae>%n%cn <%ce>' "$commit" > "$RUNNER_TEMP/identities"

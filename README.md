@@ -18,7 +18,10 @@ SSR-M8T, Synergy SSR-M8M.  `@@Sm` is an SSR-M8 extension (p. 73):
 
 Build with `cargo build --release`; run the binary on that host.
 `make lint` and `make test` before each commit; `make hooks` once per
-clone.
+clone.  CI (`.github/workflows/ci.yml`): deb-workflows' `rust-ci.yml`
+(fmt, clippy, tests), `make lint`, and `.githooks/commit-msg` over
+every commit.  `audit.yml`: `cargo audit`, weekly and on a change to
+`Cargo.toml` or `Cargo.lock`.
 
 ## Config
 
