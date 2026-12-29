@@ -36,7 +36,7 @@ mod tests {
 
     #[test]
     fn appends_timestamped_lines() {
-        let dir = std::env::temp_dir().join(format!("cns-events-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("cnsclockii-events-{}", std::process::id()));
         let path = dir.join("events.log");
         let events = Events::to_file(path.clone());
         events.record("first").expect("writes");

@@ -2,7 +2,7 @@
 
 ## Project
 
-- `cns`: the CNS Clock II's GPS receiver, a Synergy SSR-M8F+ speaking
+- `cnsclockii`: the CNS Clock II's GPS receiver, a Synergy SSR-M8F+ speaking
   Motorola M12+ binary.  `README.md` says what it does.
 - The protocol comes from `third_party/motorola/m12plus-users-guide.pdf`
   and `third_party/cns/cns-clock-ii-manual-2024.pdf`, cited by page.
@@ -10,7 +10,7 @@
 - The wire format (framing, message IDs, each message's encoding and
   decoding) and units come from gps-wire's `motorola-oncore` and
   `gps-types` (github.com/charlieh0tel/gps-wire).  `src/m12.rs` keeps
-  only what cns makes of them: display, the withheld position, hold.
+  only what cnsclockii makes of them: display, the withheld position, hold.
 
 ## Hardware
 

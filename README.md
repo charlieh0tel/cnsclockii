@@ -1,6 +1,6 @@
 # cnsclockii
 
-`cns`: the CNS Clock II's GPS receiver, a Synergy SSR-M8F+ (its `@@Cj`)
+`cnsclockii`: the CNS Clock II's GPS receiver, a Synergy SSR-M8F+ (its `@@Cj`)
 speaking Motorola M12+ binary at 9600 8N1, on the host it is plugged
 into.  Messages per the M12+ User's Guide rev 6.X
 (`third_party/motorola/m12plus-users-guide.pdf`), `@@Sm` per the CNS
@@ -23,11 +23,11 @@ clone.
 ## Config
 
 A private file outside every repository, default
-`$XDG_CONFIG_HOME/bench/cns.toml`, else `~/.config/bench/cns.toml`
+`$XDG_CONFIG_HOME/bench/cnsclockii.toml`, else `~/.config/bench/cnsclockii.toml`
 (`--config` for another).  `dump` writes its `[settings]` table.
 
 ```toml
-events = "/home/USER/.local/state/bench/cns-events.log"
+events = "/home/USER/.local/state/bench/cnsclockii-events.log"
 
 [[clock]]                       # one per clock
 serial = 404426                 # the clock's, not @@Cj's: its internal delay

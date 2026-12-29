@@ -1,5 +1,5 @@
-//! What cns makes of the M12+ messages gps-wire's `motorola-oncore`
-//! encodes and decodes: how each value is shown, the position as cns
+//! What cnsclockii makes of the M12+ messages gps-wire's `motorola-oncore`
+//! encodes and decodes: how each value is shown, the position as cnsclockii
 //! holds it, and what it reads from `@@Ha`, `@@Hn` and `@@Cj`.  Pages are
 //! the M12+ User's Guide rev 6.X's (09FEB05,
 //! `third_party/motorola/m12plus-users-guide.pdf`), as printed.
@@ -23,7 +23,7 @@ use motorola_oncore::m12::time_raim::PulseStatus;
 use motorola_oncore::units::{HalfDegreesCelsius, OffsetHertz};
 use motorola_oncore::values::{AtmosphericCorrection, PulseMode, RaimAbility, RaimSolution};
 
-/// Room for any frame cns sends or reads.
+/// Room for any frame cnsclockii sends or reads.
 const FRAME_ROOM: usize = if M12_MAX_COMMAND > M12_MAX_RESPONSE { M12_MAX_COMMAND } else { M12_MAX_RESPONSE };
 
 /// The frame one of gps-wire's encoders writes.
@@ -36,7 +36,7 @@ pub(crate) fn frame(encode: impl FnOnce(&mut [u8]) -> Result<usize, NoRoom>) -> 
 /// After a code or value the guide gives no meaning.
 pub(crate) const UNDEFINED: &str = "(not a defined value)";
 
-/// How cns shows a value in its output and the events log.
+/// How cnsclockii shows a value in its output and the events log.
 pub(crate) trait Show {
     fn show(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result;
 
@@ -58,7 +58,7 @@ impl<T: Show> fmt::Display for Shown<'_, T> {
     }
 }
 
-/// A setting as cns checks and sets it, with what it is for its output.
+/// A setting as cnsclockii checks and sets it, with what it is for its output.
 pub(crate) trait Described: Setting + Show + PartialEq {
     const MEANING: &'static str;
 }
@@ -225,7 +225,7 @@ impl<T: Show> Show for Coded<T> {
     }
 }
 
-/// A position as cns holds it: latitude and longitude in mas, north and
+/// A position as cnsclockii holds it: latitude and longitude in mas, north and
 /// east positive, and GPS (ellipsoid) height (pp. 94, 157).  Its `Debug`
 /// and `Display` never show the coordinates, unlike gps-wire's types.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -330,7 +330,7 @@ pub(crate) fn satellites(set: PrnSet) -> Vec<u8> {
     (1..=PRNS).filter_map(Prn::new).filter(|&prn| set.contains(prn)).map(Prn::get).collect()
 }
 
-/// `@@Cj`'s text as cns shows it: its lines, trimmed, the blank ones left
+/// `@@Cj`'s text as cnsclockii shows it: its lines, trimmed, the blank ones left
 /// out (p. 128).
 pub(crate) fn id_lines(text: &[u8]) -> String {
     String::from_utf8_lossy(text)

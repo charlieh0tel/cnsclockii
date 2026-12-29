@@ -1,4 +1,4 @@
-//! `cns`: the CNS Clock II's GPS receiver, a Synergy SSR-M8F+ speaking
+//! `cnsclockii`: the CNS Clock II's GPS receiver, a Synergy SSR-M8F+ speaking
 //! Motorola M12+ binary at 9600 8N1, on the host it is plugged into.
 //!
 //! Its settings and, if it is to be held anywhere, its position come from
@@ -33,8 +33,8 @@ const PORT_READ_TIMEOUT: Duration = Duration::from_millis(200);
 #[derive(Debug, Parser)]
 #[command(version, about = "The CNS Clock II's GPS receiver: check, set and hold it")]
 struct Cli {
-    /// The private config (default: `$XDG_CONFIG_HOME/bench/cns.toml`, else
-    /// `~/.config/bench/cns.toml`).
+    /// The private config (default: `$XDG_CONFIG_HOME/bench/cnsclockii.toml`, else
+    /// `~/.config/bench/cnsclockii.toml`).
     #[arg(long, global = true)]
     config: Option<PathBuf>,
     /// The receiver's serial port, in place of the config's.
@@ -126,7 +126,7 @@ fn main() -> ExitCode {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::FAILURE,
         Err(error) => {
-            eprintln!("cns: {error:#}");
+            eprintln!("cnsclockii: {error:#}");
             ExitCode::from(2)
         }
     }

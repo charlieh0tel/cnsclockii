@@ -1,7 +1,7 @@
 //! The private config: the events log, the clocks it may be run on, the
 //! settings they should have and, if it is to be held anywhere, the
 //! position.  It is kept outside every repository (default
-//! `~/.config/bench/cns.toml`).
+//! `~/.config/bench/cnsclockii.toml`).
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -356,13 +356,13 @@ impl Settings {
     }
 }
 
-/// `$XDG_CONFIG_HOME/bench/cns.toml`, else `~/.config/bench/cns.toml`.
+/// `$XDG_CONFIG_HOME/bench/cnsclockii.toml`, else `~/.config/bench/cnsclockii.toml`.
 pub(crate) fn default_path() -> Result<PathBuf> {
     let base = match std::env::var_os("XDG_CONFIG_HOME") {
         Some(dir) if !dir.is_empty() => PathBuf::from(dir),
         _ => PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?).join(".config"),
     };
-    Ok(base.join("bench").join("cns.toml"))
+    Ok(base.join("bench").join("cnsclockii.toml"))
 }
 
 pub(crate) fn load(path: &Path) -> Result<Config> {
@@ -401,7 +401,7 @@ mod tests {
     const REV_E_DEVICE: &str = "/dev/serial/by-id/e";
 
     const EXAMPLE: &str = r#"
-events = "/var/tmp/cns-events.log"
+events = "/var/tmp/cnsclockii-events.log"
 
 [[clock]]
 serial = 404426
