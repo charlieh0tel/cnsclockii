@@ -1,3 +1,10 @@
+cnsclockii (0.1.1-1) unstable; urgency=low
+
+  * --serial picks a [[clock]] from the config by its serial number,
+    in place of --device's path.
+
+ -- Christopher Hoover <ch@murgatroid.com>  Tue, 29 Dec 2026 20:54:14 -0800
+
 cnsclockii (0.1.0-1) unstable; urgency=low
 
   * First release.  cnsclockii checks, sets and holds the CNS Clock II's
