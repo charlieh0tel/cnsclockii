@@ -1,3 +1,10 @@
+cnsclockii (0.1.4-1) unstable; urgency=low
+
+  * The udev rule gives ftdi_sio USB ID 0403:eda8, which some clocks
+    carry: such a clock gets a serial port without GPSTime's rule.
+
+ -- Christopher Hoover <ch@murgatroid.com>  Wed, 30 Dec 2026 13:07:49 -0800
+
 cnsclockii (0.1.3-1) unstable; urgency=low
 
   * A udev rule for each CNS Clock II: ModemManager leaves its port
