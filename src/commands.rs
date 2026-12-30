@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use gps_types::values::{DateTime, TimeBase};
+use motorola_oncore::m12::constellation::ConstellationMode;
 use motorola_oncore::m12::setting::{
     AtmosphericCorrectionSelect, CableDelay, CombinedTime, HoldPosition, MaskAngle, PositionControl,
     PulseControl, PulseOffset, Setting, TimeMode, TimeRaimAlarm, TimeRaimSelect,
@@ -103,6 +104,15 @@ fn settings<P: Port>(receiver: &mut Receiver<P>, wanted: &Wanted, apply: Apply) 
         one(receiver, wanted.traim, apply)?,
         one(receiver, wanted.traim_alarm_limit, apply)?,
     ]);
+    if let Some(constellations) = wanted.constellations {
+        outcomes.push(match receiver.kind()? {
+            Kind::SsrM8 => one(receiver, constellations, apply)?,
+            Kind::Other => {
+                println!("{} {}: not on an M12+", ConstellationMode::ID, ConstellationMode::MEANING);
+                Outcome::Same
+            }
+        });
+    }
     Ok(outcomes)
 }
 
@@ -277,6 +287,10 @@ pub(crate) fn dump<P: Port>(
         pulse_control: receiver.query::<PulseControl>()?,
         traim: receiver.query::<TimeRaimSelect>()?,
         traim_alarm_limit: receiver.query::<TimeRaimAlarm>()?,
+        constellations: match receiver.kind()? {
+            Kind::SsrM8 => Some(receiver.query::<ConstellationMode>()?),
+            Kind::Other => None,
+        },
     };
     Ok(toml::to_string(&SettingsTable { settings: Settings::from_wanted(&wanted) })?)
 }
@@ -575,9 +589,10 @@ mod tests {
 
     use gps_types::units::{Centimeters, HundredNanoseconds, MilliArcSeconds, Nanoseconds};
     use motorola_oncore::framing::MessageId;
+    use motorola_oncore::m12::constellation::ConstellationMode;
     use motorola_oncore::m12::message::{
         GB_COMBINED_TIME, GC_PULSE_CONTROL, GD_POSITION_CONTROL, GE_TIME_RAIM_SELECT, GF_TIME_RAIM_ALARM,
-        HA_POSITION_STATUS, HN_TIME_RAIM, SM_SAVE_CONFIGURATION,
+        HA_POSITION_STATUS, HN_TIME_RAIM, SC_SET_CONSTELLATION, SM_SAVE_CONFIGURATION,
     };
     use motorola_oncore::m12::setting::{CableDelay, PositionControl, PulseOffset, Setting, TimeRaimAlarm};
     use motorola_oncore::m12::status::{PositionStatus, TimeModeStatus};
@@ -637,6 +652,7 @@ mod tests {
             pulse_control = "continuous"
             traim = "on"
             traim_alarm_limit_ns = 500
+            constellations = ["gps"]
         "#;
         toml::from_str::<Settings>(text).expect("parses")
     }
@@ -657,7 +673,14 @@ mod tests {
             (GF_TIME_RAIM_ALARM, data(&w.traim_alarm_limit)),
             (GD_POSITION_CONTROL, data(&PositionControl::ThreeDimensional)),
             (AS_HOLD_POSITION, data(&HELD.hold().expect("in range"))),
+            (SC_SET_CONSTELLATION, data(&w.constellations.expect("configured"))),
         ])
+    }
+
+    /// `@@Sc` 0x13, as one SSR-M8F+ answered: GPS, GLONASS and QZSS.
+    fn other_constellations() -> Vec<u8> {
+        let mode = ConstellationMode::GPS.union(ConstellationMode::GLONASS).expect("settable");
+        data(&mode.union(ConstellationMode::QZSS).expect("settable"))
     }
 
     fn receiver(values: HashMap<MessageId, Vec<u8>>, holding: bool) -> Receiver<FakePort> {
@@ -901,6 +924,24 @@ mod tests {
         let text = dump(&mut receiver(values(&w), true), internal(), &settings()).expect("runs");
         let table = toml::from_str::<SettingsTable>(&text).expect("parses");
         assert_eq!(table.settings.wanted(internal()).expect("valid"), w);
+    }
+
+    #[test]
+    fn constellations_are_set_on_an_ssr_m8_only() {
+        let w = wanted();
+        let mut v = values(&w);
+        v.insert(SC_SET_CONSTELLATION, other_constellations());
+        let mut ssr = receiver(v.clone(), true);
+        assert!(!check(&mut ssr, &w, Some(HELD)).expect("runs"));
+        assert!(set(&mut ssr, &w, true, false).expect("runs"));
+        assert_eq!(ssr.port().commands, [SC_SET_CONSTELLATION, SM_SAVE_CONFIGURATION]);
+        assert!(check(&mut ssr, &w, Some(HELD)).expect("runs"));
+        let mut r = m12(v, true);
+        assert!(check(&mut r, &w, Some(HELD)).expect("runs"));
+        assert!(set(&mut r, &w, true, false).expect("runs"));
+        assert!(r.port().commands.is_empty());
+        let text = dump(&mut r, internal(), &settings()).expect("runs");
+        assert!(!text.contains("constellations"));
     }
 
     #[test]

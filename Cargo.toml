@@ -9,9 +9,9 @@ edition = "2024"
 [dependencies]
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }
-gps-types = "0.4.0"
+gps-types = "0.4.1"
 jiff = "1.1.0"
-motorola-oncore = "0.4.0"
+motorola-oncore = "0.4.1"
 serde = { version = "1.0.229", features = ["derive"] }
 serialport = { version = "4.10.1", default-features = false }
 thiserror = "2.0.21"
