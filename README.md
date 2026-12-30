@@ -195,3 +195,15 @@ is the `@@Gd` 0 to `@@Gd` 1 run.
 
 It never queries `@@As`.  It leaves `@@Ha`, `@@Hn` and `@@Bb` streaming
 once a second.
+
+To the SSR-M8F+ (Rev M) it sent the same, but:
+
+- `@@Bh` is not in the rate 0 list.
+- After `@@Aq` 3: `@@Ar` 1, `@@Ah` 2, `@@Aj` 4, `@@AB` 4, `@@AE` 0
+  (`vp-oncore-command-reference.pdf`: position fix algorithm, satellite
+  select options, xDOP type, application type, output align).  The
+  receiver answered all but `@@AE`.
+- After `@@Ha` 1: `@@Sc` 0, a query, answered 0x13 (GPS, GLONASS and
+  QZSS); then `@@Sc` 1, GPS only (CNS manual, p. 74).  cnsclockii
+  neither reads nor sets `@@Sc`.
+- After `@@Az`: `@@Hn` 1 again.
