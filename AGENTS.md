@@ -20,6 +20,8 @@
 - No position, hostname or address that locates the bench in the
   repository, in output or in logs.  Positions live only in the private
   config.
+- A `[[clock]]`'s `device` names only that clock (`/dev/serial/by-id/...`),
+  never a link to whichever clock is plugged in.
 
 ## Critical Rules
 
@@ -43,6 +45,9 @@
 - One functional change per PR.  Rebase merge only.
 - `make lint` and `make test` pass before committing.
 - Never use -a to commit; always enumerate the files.
+- Work in a git worktree under `work/`, not the main checkout.
+- Anything large (builds, clones, worktrees, dumps, logs) goes in
+  `work/`; git ignores it.
 
 ## Programming Rules
 
