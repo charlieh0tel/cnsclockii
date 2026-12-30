@@ -121,6 +121,17 @@ setting_names!(
     }
 );
 
+/// Which `[[clock]]` the command line names.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Named<'a> {
+    /// Neither: the one whose device is there.
+    Neither,
+    /// `--device`: the one with this device.
+    Device(&'a Path),
+    /// `--serial`: the one with this serial number.
+    Serial(u32),
+}
+
 /// One CNS clock.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -262,28 +273,38 @@ impl Config {
         self.settings.wanted(clock.internal_delay()?)
     }
 
-    /// The clock on `device` if given, else the one whose device is there.
-    pub(crate) fn clock(&self, device: Option<&Path>) -> Result<&Clock> {
-        self.choose(device, Path::exists, same_file)
+    /// The clock the command line names, else the one whose device is there.
+    pub(crate) fn clock(&self, named: Named<'_>) -> Result<&Clock> {
+        self.choose(named, Path::exists, same_file)
     }
 
     fn choose(
         &self,
-        device: Option<&Path>,
+        named: Named<'_>,
         present: impl Fn(&Path) -> bool,
         same: impl Fn(&Path, &Path) -> bool,
     ) -> Result<&Clock> {
-        let named = |clock: &&Clock| device.is_none_or(|device| same(device, &clock.device));
+        let is_named = |clock: &&Clock| match named {
+            Named::Neither => true,
+            Named::Device(device) => same(device, &clock.device),
+            Named::Serial(serial) => clock.serial == serial,
+        };
         let candidates: Vec<&Clock> =
-            self.clocks.iter().filter(named).filter(|c| present(&c.device)).collect();
+            self.clocks.iter().filter(is_named).filter(|c| present(&c.device)).collect();
         match candidates.as_slice() {
             [clock] => Ok(clock),
-            [] => match device {
-                Some(device) => anyhow::bail!("{} is no [[clock]]'s device", device.display()),
-                None => anyhow::bail!("no [[clock]]'s device is there"),
+            [] => match named {
+                Named::Neither => anyhow::bail!("no [[clock]]'s device is there"),
+                Named::Device(device) => anyhow::bail!("{} is no [[clock]]'s device", device.display()),
+                Named::Serial(serial) => match self.clocks.iter().find(|c| c.serial == serial) {
+                    Some(clock) => {
+                        anyhow::bail!("clock {serial}'s device {} is not there", clock.device.display())
+                    }
+                    None => anyhow::bail!("no [[clock]] has serial {serial}"),
+                },
             },
             more => anyhow::bail!(
-                "clocks {} are all there: give --device",
+                "clocks {} are all there: give --serial or --device",
                 more.iter().map(|c| c.serial.to_string()).collect::<Vec<_>>().join(", ")
             ),
         }
@@ -378,7 +399,7 @@ mod tests {
 
     use super::{
         AtmosphericCorrection, AtmosphericCorrectionSelect, CableDelay, CableDelays, Config,
-        HundredNanoseconds, InternalDelay, Nanoseconds, PulseOffset, Settings, TimeRaimAlarm,
+        HundredNanoseconds, InternalDelay, Named, Nanoseconds, PulseOffset, Settings, TimeRaimAlarm,
     };
 
     fn cable_delay(ns: u32) -> CableDelay {
@@ -535,15 +556,19 @@ ellipsoid_height_m = 30.0
     fn the_clock_used_is_the_one_there_or_named() {
         let config: Config = toml::from_str(EXAMPLE).expect("parses");
         let same = |a: &Path, b: &Path| a == b;
-        let serial = |device: Option<&str>, there: &[&str]| {
+        let serial = |named: Named<'_>, there: &[&str]| {
             let present = |path: &Path| there.iter().any(|d| path == Path::new(d));
-            config.choose(device.map(Path::new), present, same).map(|clock| clock.serial)
+            config.choose(named, present, same).map(|clock| clock.serial)
         };
         let both = [REV_M_DEVICE, REV_E_DEVICE];
-        assert_eq!(serial(None, &[REV_E_DEVICE]).expect("one there"), REV_E_SERIAL);
-        assert_eq!(serial(Some(REV_M_DEVICE), &both).expect("named"), REV_M_SERIAL);
-        assert!(serial(None, &both).is_err());
-        assert!(serial(None, &[]).is_err());
-        assert!(serial(Some(REV_M_DEVICE), &[REV_E_DEVICE]).is_err());
+        let rev_m = Named::Device(Path::new(REV_M_DEVICE));
+        assert_eq!(serial(Named::Neither, &[REV_E_DEVICE]).expect("one there"), REV_E_SERIAL);
+        assert_eq!(serial(rev_m, &both).expect("named"), REV_M_SERIAL);
+        assert_eq!(serial(Named::Serial(REV_E_SERIAL), &both).expect("named"), REV_E_SERIAL);
+        assert!(serial(Named::Neither, &both).is_err());
+        assert!(serial(Named::Neither, &[]).is_err());
+        assert!(serial(rev_m, &[REV_E_DEVICE]).is_err());
+        assert!(serial(Named::Serial(REV_M_SERIAL), &[REV_E_DEVICE]).is_err());
+        assert!(serial(Named::Serial(NOT_A_SERIAL), &both).is_err());
     }
 }

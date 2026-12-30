@@ -68,10 +68,10 @@ config does: what is left after the internal and measurement delays is
 the antenna cable's.
 
 The clock used is the one whose `device` is there; with two there,
-`--device` picks one.  A `/dev/serial/by-id/` path names one clock by
-its USB serial number.  `--device` alone, with no `[[clock]]` of that
-device, runs only commands that need no settings; those also run
-without a config.
+`--serial` (a `[[clock]]`'s `serial`) or `--device` picks one.  A
+`/dev/serial/by-id/` path names one clock by its USB serial number.
+`--device` alone, with no `[[clock]]` of that device, runs only
+commands that need no settings; those also run without a config.
 
 ## Install
 

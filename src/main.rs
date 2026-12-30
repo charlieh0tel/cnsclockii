@@ -21,7 +21,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, Parser, Subcommand};
 
-use crate::config::{Clock, Config};
+use crate::config::{Clock, Config, Named};
 use crate::events::Events;
 use crate::geo::Geodetic;
 use crate::receiver::Receiver;
@@ -40,6 +40,9 @@ struct Cli {
     /// The receiver's serial port, in place of the config's.
     #[arg(long, global = true)]
     device: Option<PathBuf>,
+    /// The config's `[[clock]]` with this serial number.
+    #[arg(long, global = true, conflicts_with = "device")]
+    serial: Option<u32>,
     #[command(subcommand)]
     command: Command,
 }
@@ -143,18 +146,24 @@ fn load_config(cli: &Cli, required: bool) -> Result<Option<Config>> {
 }
 
 fn run(cli: Cli) -> Result<bool> {
-    let required = matches!(
-        &cli.command,
-        Command::Check
-            | Command::Set { .. }
-            | Command::Dump
-            | Command::Position(PositionCommand::Set {
-                source: PositionSource { from_config: true, .. },
-                ..
-            })
-    );
+    let required = cli.serial.is_some()
+        || matches!(
+            &cli.command,
+            Command::Check
+                | Command::Set { .. }
+                | Command::Dump
+                | Command::Position(PositionCommand::Set {
+                    source: PositionSource { from_config: true, .. },
+                    ..
+                })
+        );
     let config = load_config(&cli, required)?;
-    let clock = config.as_ref().map(|c| c.clock(cli.device.as_deref()));
+    let named = match (&cli.device, cli.serial) {
+        (Some(device), _) => Named::Device(device),
+        (None, Some(serial)) => Named::Serial(serial),
+        (None, None) => Named::Neither,
+    };
+    let clock = config.as_ref().map(|c| c.clock(named));
     let chosen = || -> Result<&Clock> {
         match &clock {
             Some(Ok(clock)) => Ok(clock),
@@ -164,7 +173,7 @@ fn run(cli: Cli) -> Result<bool> {
     };
     let device = match &cli.device {
         Some(device) => device.clone(),
-        None => chosen().context("no device: give --device or a config")?.device.clone(),
+        None => chosen().context("no device: give --serial, --device or a config")?.device.clone(),
     };
     let events = config.as_ref().and_then(|c| c.events.clone()).map_or_else(Events::none, Events::to_file);
     let port = serialport::new(device.to_string_lossy(), BAUD)
