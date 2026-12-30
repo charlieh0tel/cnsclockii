@@ -171,9 +171,10 @@ fn run(cli: Cli) -> Result<bool> {
             None => bail!("this needs the config"),
         }
     };
-    let device = match &cli.device {
-        Some(device) => device.clone(),
-        None => chosen().context("no device: give --serial, --device or a config")?.device.clone(),
+    let device = match (&cli.device, &clock) {
+        (Some(device), _) => device.clone(),
+        (None, None) => bail!("no device: give --device or a config"),
+        (None, Some(_)) => chosen()?.device.clone(),
     };
     let events = config.as_ref().and_then(|c| c.events.clone()).map_or_else(Events::none, Events::to_file);
     let port = serialport::new(device.to_string_lossy(), BAUD)
