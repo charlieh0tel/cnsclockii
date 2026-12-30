@@ -346,10 +346,14 @@ impl Config {
                     None => anyhow::bail!("no [[clock]] has serial {serial}"),
                 },
             },
-            more => anyhow::bail!(
-                "clocks {} are all there: give --serial or --device",
-                more.iter().map(|c| c.serial.to_string()).collect::<Vec<_>>().join(", ")
-            ),
+            more => {
+                let serials: Vec<String> = more.iter().map(|c| c.serial.to_string()).collect();
+                let (last, rest) = serials.split_last().expect("two or more");
+                anyhow::bail!(
+                    "clocks {} and {last} are plugged in: pick one with --serial or --device",
+                    rest.join(", ")
+                )
+            }
         }
     }
 
@@ -620,7 +624,13 @@ ellipsoid_height_m = 30.0
         assert_eq!(serial(Named::Neither, &[REV_E_DEVICE]).expect("one there"), REV_E_SERIAL);
         assert_eq!(serial(rev_m, &both).expect("named"), REV_M_SERIAL);
         assert_eq!(serial(Named::Serial(REV_E_SERIAL), &both).expect("named"), REV_E_SERIAL);
-        assert!(serial(Named::Neither, &both).is_err());
+        let error = config.choose(Named::Neither, |_| true, same).expect_err("both there");
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "clocks {REV_M_SERIAL} and {REV_E_SERIAL} are plugged in: pick one with --serial or --device"
+            )
+        );
         assert!(serial(Named::Neither, &[]).is_err());
         assert!(serial(rev_m, &[REV_E_DEVICE]).is_err());
         assert!(serial(Named::Serial(REV_M_SERIAL), &[REV_E_DEVICE]).is_err());
