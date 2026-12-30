@@ -119,9 +119,20 @@ impl Show for ConstellationMode {
     }
 }
 
+/// One second, in `@@Ay`'s unit.
+const NANOSECONDS_PER_SECOND: u32 = 1_000_000_000;
+
+/// The 1 PPS `@@Ay` puts past half a second after the second is shown as
+/// early by the rest: 999999000 ns is 1000 ns before the next second.
 impl Show for PulseOffset {
     fn show(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} ns", self.get().0)
+        let offset = self.get().0;
+        let half = NANOSECONDS_PER_SECOND / 2;
+        match offset {
+            0 => write!(f, "0 ns (1 PPS on the second)"),
+            late if late <= half => write!(f, "{late} ns (1 PPS {late} ns late)"),
+            _ => write!(f, "{offset} ns (1 PPS {} ns early)", NANOSECONDS_PER_SECOND - offset),
+        }
     }
 }
 
@@ -365,7 +376,7 @@ pub(crate) fn id_lines(text: &[u8]) -> String {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use gps_types::units::{Centimeters, MilliArcSeconds, PrnSet, Seconds};
+    use gps_types::units::{Centimeters, MilliArcSeconds, Nanoseconds, PrnSet, Seconds};
     use motorola_oncore::framing::OVERHEAD;
     use motorola_oncore::m12::message::{HA_POSITION_STATUS, HN_TIME_RAIM, response_length};
     use motorola_oncore::m12::setting::{
@@ -560,5 +571,16 @@ pub(crate) mod tests {
     fn receiver_id_lines() {
         let text = b"\r\nCOPYRIGHT 2021\r\nSFTW P/N # 160S1287-SW\r\n   \r\n";
         assert_eq!(id_lines(text), "COPYRIGHT 2021\nSFTW P/N # 160S1287-SW");
+    }
+
+    #[test]
+    fn a_pulse_offset_shows_how_early_or_late_the_pulse_is() {
+        /// The CNS clock's `@@Ay`: 1000 ns before the second.
+        const CNS_OFFSET: Nanoseconds<u32> = Nanoseconds(999_999_000);
+        const LATE: Nanoseconds<u32> = Nanoseconds(100);
+        let shown = |offset| PulseOffset::new(offset).expect("in range").shown().to_string();
+        assert_eq!(shown(CNS_OFFSET), "999999000 ns (1 PPS 1000 ns early)");
+        assert_eq!(shown(LATE), "100 ns (1 PPS 100 ns late)");
+        assert_eq!(shown(Nanoseconds(0)), "0 ns (1 PPS on the second)");
     }
 }
