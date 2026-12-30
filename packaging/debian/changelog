@@ -1,3 +1,10 @@
+cnsclockii (0.1.2-1) unstable; urgency=low
+
+  * constellations in [settings]: check and set an SSR-M8's @@Sc,
+    the constellations it uses; shown as not on an M12+ on any other.
+
+ -- Christopher Hoover <ch@murgatroid.com>  Wed, 30 Dec 2026 06:45:34 -0800
+
 cnsclockii (0.1.1-1) unstable; urgency=low
 
   * --serial picks a [[clock]] from the config by its serial number,
