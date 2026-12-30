@@ -1,6 +1,6 @@
 [package]
 name = "cnsclockii"
-version = "0.1.4"
+version = "0.1.5"
 license = "GPL-3.0-only"
 repository = "https://github.com/charlieh0tel/cnsclockii"
 description = "Check, set and hold the CNS Clock II's GPS receiver"
