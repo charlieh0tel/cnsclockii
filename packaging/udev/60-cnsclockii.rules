@@ -1,2 +1,3 @@
 # CNS Clock II (CNS Systems)
+ACTION=="add", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="0403", ATTR{idProduct}=="eda8", RUN{builtin}+="kmod load ftdi_sio", RUN+="/bin/sh -c 'grep -q -i 0403.eda8 /sys/bus/usb-serial/drivers/ftdi_sio/new_id || echo 0403 eda8 > /sys/bus/usb-serial/drivers/ftdi_sio/new_id'"
 SUBSYSTEM=="tty", ATTRS{idVendor}=="0403", ATTRS{product}=="CNS Clock II", ENV{ID_MM_DEVICE_IGNORE}="1", SYMLINK+="tty_cnsclockii", SYMLINK+="tty_cnsclockii_%s{serial}"

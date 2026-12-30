@@ -97,7 +97,9 @@ sudo dpkg -i "$(make -s deb | tail -1)"
 `make deb` prints the package's path, under `target/debian/`.
 
 The package is `cnsclockii`: `/usr/bin/cnsclockii`, the README and
-`/usr/lib/udev/rules.d/60-cnsclockii.rules`.  For each CNS Clock II
+`/usr/lib/udev/rules.d/60-cnsclockii.rules`.  The kernel's
+`ftdi_sio` lacks USB ID 0403:eda8, which some clocks carry: the rule
+adds it, and without that such a clock gets no serial port.  For each CNS Clock II
 (USB product "CNS Clock II") the rule keeps ModemManager from probing
 its port, and links `/dev/tty_cnsclockii` and
 `/dev/tty_cnsclockii_<USB serial>`.  With several clocks plugged in,
