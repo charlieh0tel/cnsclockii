@@ -1,3 +1,15 @@
+cnsclockii (0.1.3-1) unstable; urgency=low
+
+  * A udev rule for each CNS Clock II: ModemManager leaves its port
+    alone, and /dev/tty_cnsclockii and /dev/tty_cnsclockii_<USB serial>
+    link to it.
+  * @@Ay shows how early or late the 1 PPS is: 999999000 ns is 1000 ns
+    early.
+  * With two clocks plugged in, the error names them and says to pick
+    one with --serial or --device.
+
+ -- Christopher Hoover <ch@murgatroid.com>  Wed, 30 Dec 2026 10:21:12 -0800
+
 cnsclockii (0.1.2-1) unstable; urgency=low
 
   * constellations in [settings]: check and set an SSR-M8's @@Sc,
