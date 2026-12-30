@@ -161,9 +161,9 @@ checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 
 [[package]]
 name = "gps-types"
-version = "0.2.3"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1722eebcb71bc65e1c45d29d8d520dce4b96fe279fa4ba9850dd8ef7bbe1db1e"
+checksum = "91ee740ffc90261cc71758ca7441e400c6027051913bc4e879c665ac625ae7d2"
 dependencies = [
  "thiserror",
 ]
@@ -281,9 +281,9 @@ dependencies = [
 
 [[package]]
 name = "motorola-oncore"
-version = "0.2.3"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9c1e01e73772160c57670c265c1cd81eeeae239bdd188c5b16cac96fbe2b73c7"
+checksum = "b86cadae0edc7666f304aa1e74509cd8239bb86903edafb496d97ecd2047628e"
 dependencies = [
  "gps-types",
  "thiserror",
