@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use gps_types::units::{Degrees, HundredNanoseconds, Nanoseconds};
 use gps_types::values::TimeBase;
+use motorola_oncore::m12::constellation::ConstellationMode;
 use motorola_oncore::m12::setting::{
     AtmosphericCorrectionSelect, CableDelay, MaskAngle, PulseControl, PulseOffset, TimeMode, TimeRaimAlarm,
     TimeRaimSelect,
@@ -35,7 +36,7 @@ pub(crate) struct Config {
 }
 
 /// The receiver settings, in a person's units.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Settings {
     pub(crate) pulse_offset_ns: u32,
@@ -52,6 +53,47 @@ pub(crate) struct Settings {
     pub(crate) traim: TraimName,
     /// A multiple of 100 ns, 300 to 1,000,000.
     pub(crate) traim_alarm_limit_ns: u32,
+    /// `@@Sc`, an SSR-M8's only; left out, it is left alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) constellations: Option<Vec<ConstellationName>>,
+}
+
+/// One of `@@Sc`'s constellations (CNS manual, p. 74), as the config names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum ConstellationName {
+    Gps,
+    Glonass,
+    Galileo,
+    Beidou,
+    Qzss,
+    Other1,
+    Other2,
+    Sbas,
+}
+
+/// Each constellation name with its `@@Sc` bit.
+const CONSTELLATIONS: [(ConstellationName, ConstellationMode); 8] = [
+    (ConstellationName::Gps, ConstellationMode::GPS),
+    (ConstellationName::Glonass, ConstellationMode::GLONASS),
+    (ConstellationName::Galileo, ConstellationMode::GALILEO),
+    (ConstellationName::Beidou, ConstellationMode::BEIDOU),
+    (ConstellationName::Qzss, ConstellationMode::QZSS),
+    (ConstellationName::Other1, ConstellationMode::OTHER_1),
+    (ConstellationName::Other2, ConstellationMode::OTHER_2),
+    (ConstellationName::Sbas, ConstellationMode::SBAS),
+];
+
+/// The `@@Sc` mode of `names`: none if empty or all eight, which `@@Sc`
+/// takes as a query.
+fn constellation_mode(names: &[ConstellationName]) -> Option<ConstellationMode> {
+    let bits = CONSTELLATIONS.iter().filter(|(name, _)| names.contains(name)).map(|(_, mode)| mode.bits());
+    ConstellationMode::new(bits.fold(0, |all, bit| all | bit))
+}
+
+/// The names of `mode`'s constellations.
+fn constellation_names(mode: ConstellationMode) -> Vec<ConstellationName> {
+    CONSTELLATIONS.iter().filter(|(_, bit)| mode.contains(*bit)).map(|(name, _)| *name).collect()
 }
 
 /// Declares a setting's values as the config names them, kebab-case, each
@@ -147,7 +189,7 @@ pub(crate) struct Clock {
 }
 
 /// A file holding only `[settings]`: what `dump` writes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct SettingsTable {
     pub(crate) settings: Settings,
 }
@@ -260,6 +302,7 @@ pub(crate) struct Wanted {
     pub(crate) pulse_control: PulseControl,
     pub(crate) traim: TimeRaimSelect,
     pub(crate) traim_alarm_limit: TimeRaimAlarm,
+    pub(crate) constellations: Option<ConstellationMode>,
 }
 
 impl Clock {
@@ -344,6 +387,13 @@ impl Settings {
             .ok()
             .and_then(|hundreds| TimeRaimAlarm::new(HundredNanoseconds(hundreds)))
             .context("traim_alarm_limit_ns is outside 300 to 1,000,000")?;
+        let constellations = match &self.constellations {
+            Some(names) => Some(
+                constellation_mode(names)
+                    .context("constellations names none or all eight, which @@Sc cannot set")?,
+            ),
+            None => None,
+        };
         Ok(Wanted {
             pulse_offset: PulseOffset::new(Nanoseconds(self.pulse_offset_ns))
                 .with_context(|| format!("pulse_offset_ns is above {}", PulseOffset::MOST.0))?,
@@ -359,6 +409,7 @@ impl Settings {
             pulse_control: self.pulse_control.into(),
             traim: self.traim.into(),
             traim_alarm_limit,
+            constellations,
         })
     }
 
@@ -373,6 +424,7 @@ impl Settings {
             pulse_control: wanted.pulse_control.into(),
             traim: wanted.traim.into(),
             traim_alarm_limit_ns: u32::from(wanted.traim_alarm_limit.get().0) * NANOSECONDS_PER_HUNDRED,
+            constellations: wanted.constellations.map(constellation_names),
         }
     }
 }
@@ -397,9 +449,12 @@ pub(crate) fn load(path: &Path) -> Result<Config> {
 mod tests {
     use std::path::Path;
 
+    use motorola_oncore::m12::constellation::ConstellationMode;
+
     use super::{
-        AtmosphericCorrection, AtmosphericCorrectionSelect, CableDelay, CableDelays, Config,
-        HundredNanoseconds, InternalDelay, Named, Nanoseconds, PulseOffset, Settings, TimeRaimAlarm,
+        AtmosphericCorrection, AtmosphericCorrectionSelect, CONSTELLATIONS, CableDelay, CableDelays, Config,
+        ConstellationName, HundredNanoseconds, InternalDelay, Named, Nanoseconds, PulseOffset, Settings,
+        TimeRaimAlarm, constellation_mode, constellation_names,
     };
 
     fn cable_delay(ns: u32) -> CableDelay {
@@ -570,5 +625,19 @@ ellipsoid_height_m = 30.0
         assert!(serial(rev_m, &[REV_E_DEVICE]).is_err());
         assert!(serial(Named::Serial(REV_M_SERIAL), &[REV_E_DEVICE]).is_err());
         assert!(serial(Named::Serial(NOT_A_SERIAL), &both).is_err());
+    }
+
+    #[test]
+    fn constellations_name_sc_bits() {
+        use super::ConstellationName::{Glonass, Gps, Qzss};
+        let gps_glonass_qzss = ConstellationMode::GPS
+            .union(ConstellationMode::GLONASS)
+            .and_then(|mode| mode.union(ConstellationMode::QZSS));
+        assert_eq!(constellation_mode(&[Gps]), Some(ConstellationMode::GPS));
+        assert_eq!(constellation_mode(&[Qzss, Gps, Glonass]), gps_glonass_qzss);
+        assert_eq!(constellation_names(gps_glonass_qzss.expect("settable")), [Gps, Glonass, Qzss]);
+        assert_eq!(constellation_mode(&[]), None);
+        let all: Vec<ConstellationName> = CONSTELLATIONS.iter().map(|(name, _)| *name).collect();
+        assert_eq!(constellation_mode(&all), None);
     }
 }

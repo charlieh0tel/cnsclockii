@@ -389,9 +389,10 @@ pub(crate) mod fake {
 
     use gps_types::units::Centimeters;
     use motorola_oncore::framing::{Deframer, MessageId, OVERHEAD, encode};
+    use motorola_oncore::m12::constellation::ConstellationMode;
     use motorola_oncore::m12::message::{
-        GD_POSITION_CONTROL, M12_MAX_COMMAND, OutputRate, SM_SAVE_CONFIGURATION, WO_UNDOCUMENTED,
-        command_length, response_length,
+        GD_POSITION_CONTROL, M12_MAX_COMMAND, OutputRate, SC_SET_CONSTELLATION, SM_SAVE_CONFIGURATION,
+        WO_UNDOCUMENTED, command_length, response_length,
     };
     use motorola_oncore::m12::save::SaveRequest;
     use motorola_oncore::m12::setting::{HoldPosition, PositionControl, QUERY, Setting};
@@ -526,7 +527,8 @@ pub(crate) mod fake {
             let id = command.id();
             let body = command.data().to_vec();
             let query = !body.is_empty() && body.iter().all(|&b| b == QUERY)
-                || id == AS_HOLD_POSITION && body == HoldPosition::query_data();
+                || id == AS_HOLD_POSITION && body == HoldPosition::query_data()
+                || id == SC_SET_CONSTELLATION && body == ConstellationMode::query_data();
             if !query && self.fault == Some((id, Fault::Silent)) {
                 self.commands.push(id);
                 return Ok(());

@@ -14,7 +14,9 @@ SSR-M8F+ (`@@Cj`: FW V3.54, 15-Feb-22).  The manual (p. 3) lists other
 receivers, none tested: Motorola Oncore M12+(T), i-Lotus M12M, Synergy
 SSR-M8T, Synergy SSR-M8M.  `@@Sm` is an SSR-M8 extension (p. 73):
 `set --yes`, `save --yes`, `position set --yes` and
-`survey --yes --wait` need an SSR-M8.
+`survey --yes --wait` need an SSR-M8.  So is `@@Sc` (p. 74): on any
+other receiver `check` and `set` show `constellations` as "not on an
+M12+".
 
 Build with `cargo build --release`; run the binary on that host.
 `make lint` and `make test` before each commit; `make hooks` once per
@@ -47,6 +49,9 @@ atmospheric_correction = "both" # @@Aq: none, ionospheric, tropospheric, both
 pulse_control = "continuous"    # @@Gc: off, continuous, tracking, traim
 traim = "on"                    # @@Ge: off, on
 traim_alarm_limit_ns = 500      # @@Gf, a multiple of 100, 300 to 1000000
+constellations = ["gps"]        # @@Sc, SSR-M8 only (CNS manual, p. 74); optional, left out
+                                # it is left alone: gps, glonass, galileo, beidou, qzss,
+                                # other-1, other-2, sbas; not none, not all eight
 
 [position]                      # optional; left out, the position is left alone
 latitude_deg = 0.0
@@ -205,5 +210,5 @@ To the SSR-M8F+ (Rev M) it sent the same, but:
   receiver answered all but `@@AE`.
 - After `@@Ha` 1: `@@Sc` 0, a query, answered 0x13 (GPS, GLONASS and
   QZSS); then `@@Sc` 1, GPS only (CNS manual, p. 74).  cnsclockii
-  neither reads nor sets `@@Sc`.
+  sets it from `constellations`.
 - After `@@Az`: `@@Hn` 1 again.

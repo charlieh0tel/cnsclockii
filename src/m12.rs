@@ -11,6 +11,7 @@ use gps_types::codec::NoRoom;
 use gps_types::units::{Centimeters, MilliArcSeconds, PRNS, Prn, PrnSet, Seconds};
 use gps_types::values::{Position as ReportedPosition, TimeBase};
 use motorola_oncore::m12::Coded;
+use motorola_oncore::m12::constellation::ConstellationMode;
 use motorola_oncore::m12::message::{M12_MAX_COMMAND, M12_MAX_RESPONSE};
 use motorola_oncore::m12::setting::{
     AtmosphericCorrectionSelect, CableDelay, CombinedTime, HeightType, HoldPosition, MaskAngle,
@@ -95,7 +96,28 @@ described!(
     TimeRaimAlarm: "Time RAIM alarm limit";
     CombinedTime: "date and time";
     HoldPosition: "position-hold position";
+    ConstellationMode: "constellations";
 );
+
+/// Each `@@Sc` constellation bit as shown (CNS manual, p. 74).
+const CONSTELLATION_TEXT: [(ConstellationMode, &str); 8] = [
+    (ConstellationMode::GPS, "GPS"),
+    (ConstellationMode::GLONASS, "GLONASS"),
+    (ConstellationMode::GALILEO, "Galileo"),
+    (ConstellationMode::BEIDOU, "BeiDou"),
+    (ConstellationMode::QZSS, "QZSS"),
+    (ConstellationMode::OTHER_1, "other 1"),
+    (ConstellationMode::OTHER_2, "other 2"),
+    (ConstellationMode::SBAS, "SBAS"),
+];
+
+impl Show for ConstellationMode {
+    fn show(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let names: Vec<&str> =
+            CONSTELLATION_TEXT.iter().filter(|(bit, _)| self.contains(*bit)).map(|(_, text)| *text).collect();
+        f.write_str(&names.join(", "))
+    }
+}
 
 impl Show for PulseOffset {
     fn show(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
