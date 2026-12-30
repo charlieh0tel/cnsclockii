@@ -96,7 +96,14 @@ sudo dpkg -i "$(make -s deb | tail -1)"
 
 `make deb` prints the package's path, under `target/debian/`.
 
-The package is `cnsclockii`: `/usr/bin/cnsclockii` and the README.
+The package is `cnsclockii`: `/usr/bin/cnsclockii`, the README and
+`/usr/lib/udev/rules.d/60-cnsclockii.rules`.  For each CNS Clock II
+(USB product "CNS Clock II") the rule keeps ModemManager from probing
+its port, and links `/dev/tty_cnsclockii` and
+`/dev/tty_cnsclockii_<USB serial>`.  With several clocks plugged in,
+`/dev/tty_cnsclockii` is the last one to appear: name a clock by its
+`_<USB serial>` or `/dev/serial/by-id/` link, or `--serial`.  The links
+appear at the next plug-in or boot; installing triggers nothing.
 Versions and releases: `RELEASING.md`.
 
 ## Commands

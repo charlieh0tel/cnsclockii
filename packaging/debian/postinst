@@ -1,0 +1,7 @@
+#!/bin/sh
+# Reloads udev's rules for 60-cnsclockii.rules; triggers nothing, so no
+# plugged-in clock is touched: the links come at its next plug-in or boot.
+set -e
+if command -v udevadm >/dev/null 2>&1; then
+    udevadm control --reload || true
+fi

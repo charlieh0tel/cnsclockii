@@ -1,0 +1,2 @@
+# CNS Clock II (CNS Systems)
+SUBSYSTEM=="tty", ATTRS{idVendor}=="0403", ATTRS{product}=="CNS Clock II", ENV{ID_MM_DEVICE_IGNORE}="1", SYMLINK+="tty_cnsclockii", SYMLINK+="tty_cnsclockii_%s{serial}"

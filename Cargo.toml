@@ -35,8 +35,10 @@ depends = "$auto"
 assets = [
     ["target/release/cnsclockii", "usr/bin/", "755"],
     ["README.md", "usr/share/doc/cnsclockii/README.md", "644"],
+    ["packaging/udev/60-cnsclockii.rules", "usr/lib/udev/rules.d/", "644"],
 ]
 changelog = "packaging/debian/changelog"
+maintainer-scripts = "packaging/debian/"
 
 [lints.rust]
 missing_debug_implementations = "warn"
