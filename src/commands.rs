@@ -2,7 +2,7 @@
 //! per item; positions are shown only as distances.
 
 use std::fmt::Write as _;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use anyhow::{Context, Result, bail, ensure};
 use gps_types::codec::Coded;
@@ -26,11 +26,6 @@ use crate::m12::{
 };
 use crate::receiver::{Kind, Port, Receiver, ReceiverError, Stream};
 
-/// How long a mode set with `@@Gd` may take to show in `@@Ha`.
-/// An auto-survey's 10,000 fixes take slightly over 2.5 h (p. 13); this
-/// allows for lost fixes.
-const SURVEY_TIMEOUT: Duration = Duration::from_secs(4 * 3600);
-const SURVEY_REPORT_EVERY: Duration = Duration::from_secs(60);
 const HALF_DEGREES_PER_DEGREE: f64 = 2.0;
 const MILLISECONDS_PER_SECOND: f64 = 1000.0;
 const DOP_PER_TENTH: f64 = 0.1;
@@ -411,48 +406,6 @@ fn no_status<P: Port>(receiver: &Receiver<P>, what: &str, status: &PositionStatu
     format!("no {what} within {:?}: {}", receiver.mode_timeout(), status.receiver_status.fix().shown())
 }
 
-/// `survey`: start an auto-survey; with `wait`, follow it to the hold and save.
-pub(crate) fn survey<P: Port>(receiver: &mut Receiver<P>, send: bool, wait: bool) -> Result<bool> {
-    if !send {
-        println!(
-            "would send @@Gd 3 (auto-survey: 10,000 fixes, about 2.8 h, then position hold){}",
-            if wait { ", wait, then @@Sm 1" } else { "" }
-        );
-        println!("--yes sends it");
-        return Ok(true);
-    }
-    // `@@Gd`'s answer is not trusted; see `hold_at`.
-    receiver.set(&PositionControl::AutoSurvey)?;
-    if let Waited::TimedOut(status) = await_status(receiver, ReceiverStatus::autosurvey)? {
-        bail!(no_status(receiver, "auto-survey", &status));
-    }
-    if !wait {
-        println!("surveying; `status` follows it");
-        return Ok(true);
-    }
-    let start = Instant::now();
-    let mut reported = start;
-    loop {
-        let status = receiver.status()?;
-        if settled_hold(status.receiver_status) {
-            print_hold(&status);
-            return keep(receiver);
-        }
-        if start.elapsed() >= SURVEY_TIMEOUT {
-            bail!("survey not finished after {SURVEY_TIMEOUT:?}");
-        }
-        if reported.elapsed() >= SURVEY_REPORT_EVERY {
-            reported = Instant::now();
-            println!(
-                "{} min: {}, surveying {}",
-                start.elapsed().as_secs() / 60,
-                status.receiver_status.fix().shown(),
-                status.receiver_status.autosurvey()
-            );
-        }
-    }
-}
-
 /// The receiver's time of a message, as UTC: GPS time less GPS-UTC when
 /// it keeps GPS time; none until it has decoded GPS-UTC.
 fn receiver_utc(status: &PositionStatus) -> Option<jiff::Timestamp> {
@@ -608,6 +561,7 @@ pub(crate) fn sited(antenna: Option<&Antenna>) -> Result<Option<Sited<'_>>> {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::time::Duration;
 
     use gps_types::units::{Centimeters, HundredNanoseconds, MilliArcSeconds, Nanoseconds};
     use motorola_oncore::framing::MessageId;
@@ -624,8 +578,8 @@ mod tests {
     };
 
     use super::{
-        Antenna, Duration, InternalDelay, Position, Receiver, Settings, SettingsTable, Sited, Wanted, check,
-        dump, receiver_utc, set, status, survey, watch,
+        Antenna, InternalDelay, Position, Receiver, Settings, SettingsTable, Sited, Wanted, check, dump,
+        receiver_utc, set, status, watch,
     };
     use crate::events::Events;
     use crate::m12::tests::{GPS_LESS_UTC_S, GPS_PARAMETERS, HELD_STATUS, ha_data};
@@ -921,14 +875,6 @@ mod tests {
         assert!(r.port().holding);
         assert_eq!(r.port().held, HELD);
         assert!(!r.port().saved);
-    }
-
-    #[test]
-    fn survey_starts_and_shows_in_the_status() {
-        let mut r = receiver(values(&wanted()), true);
-        assert!(survey(&mut r, true, false).expect("runs"));
-        assert_eq!(r.port().commands, [GD_POSITION_CONTROL]);
-        assert!(r.port().surveying);
     }
 
     #[test]

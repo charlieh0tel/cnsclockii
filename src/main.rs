@@ -64,14 +64,6 @@ enum Command {
     },
     /// The receiver's settings as the config's; `@@Az` split as the config and antenna split it.
     Dump,
-    /// Start an auto-survey (`@@Gd` 3), which ends in position hold.
-    Survey {
-        #[command(flatten)]
-        send: Send,
-        /// Follow it to the hold, then save.
-        #[arg(long)]
-        wait: bool,
-    },
     /// Fix, satellites, antenna, Time RAIM, clock and time, once.
     Status,
     /// A line a second; flags the hold lost, a Time RAIM alarm, an antenna fault.
@@ -158,7 +150,6 @@ fn run(cli: Cli) -> Result<bool> {
             print!("{}", commands::dump(&mut receiver, chosen()?.internal_delay()?, settings, antenna)?);
             Ok(true)
         }
-        Command::Survey { send, wait } => commands::survey(&mut receiver, send.yes, wait),
         Command::Status => commands::status(&mut receiver),
         Command::Watch { count } => commands::watch(&mut receiver, count),
         Command::Id => {
