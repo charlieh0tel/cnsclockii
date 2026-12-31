@@ -7,10 +7,9 @@
 use std::fmt;
 use std::ops::RangeInclusive;
 
-use gps_types::codec::NoRoom;
-use gps_types::units::{Centimeters, MilliArcSeconds, PRNS, Prn, PrnSet, Seconds};
+use gps_types::codec::{Coded, NoRoom};
+use gps_types::units::{Centimeters, Hertz, MilliArcSeconds, PRNS, Prn, PrnSet, Seconds};
 use gps_types::values::{Position as ReportedPosition, TimeBase};
-use motorola_oncore::m12::Coded;
 use motorola_oncore::m12::constellation::ConstellationMode;
 use motorola_oncore::m12::message::{M12_MAX_COMMAND, M12_MAX_RESPONSE};
 use motorola_oncore::m12::setting::{
@@ -21,7 +20,7 @@ use motorola_oncore::m12::status::{
     AntennaSense, FixStatus, GmtSign, PositionStatus, ReceiverStatus, TimeModeStatus,
 };
 use motorola_oncore::m12::time_raim::PulseStatus;
-use motorola_oncore::units::{HalfDegreesCelsius, OffsetHertz};
+use motorola_oncore::units::HalfDegreesCelsius;
 use motorola_oncore::values::{AtmosphericCorrection, PulseMode, RaimAbility, RaimSolution};
 
 /// Room for any frame cnsclockii sends or reads.
@@ -177,8 +176,8 @@ impl Show for CombinedTime {
             t.minute,
             t.second,
             if o.sign == Coded::Known(GmtSign::Negative) { '-' } else { '+' },
-            o.hours,
-            o.minutes
+            o.hours.0,
+            o.minutes.0
         )
     }
 }
@@ -265,7 +264,7 @@ impl<T: Show> Show for Coded<T> {
 pub(crate) struct Position {
     pub(crate) latitude: MilliArcSeconds,
     pub(crate) longitude: MilliArcSeconds,
-    pub(crate) height: Centimeters,
+    pub(crate) height: Centimeters<i32>,
 }
 
 impl fmt::Debug for Position {
@@ -337,7 +336,7 @@ pub(crate) fn used_for_position(status: &PositionStatus) -> usize {
 }
 
 /// `@@Ha`'s oscillator offset and temperature ranges (p. 159).
-const OSCILLATOR_OFFSET_MAX: OffsetHertz = OffsetHertz(250_000);
+const OSCILLATOR_OFFSET_MAX: Hertz<u32> = Hertz(250_000);
 const OSCILLATOR_TEMPERATURE_RANGE: RangeInclusive<i16> = -110..=250;
 
 /// Whether the oscillator offset is within the manual's 0 to 250,000 Hz;
