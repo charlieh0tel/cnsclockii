@@ -1,3 +1,12 @@
+cnsclockii (0.1.6-1) unstable; urgency=low
+
+  * [[antenna]]s in the config, each with a name, a position and an
+    optional cable_delay_ns; a [[clock]]'s antenna names its own, and
+    --antenna picks another.  [position] and [settings]'
+    antenna_cable_delay_ns are refused: move them to an [[antenna]].
+
+ -- Christopher Hoover <ch@murgatroid.com>  Thu, 31 Dec 2026 13:37:56 -0800
+
 cnsclockii (0.1.5-1) unstable; urgency=low
 
   * Built on gps-wire 0.5.0; no change in behavior.
