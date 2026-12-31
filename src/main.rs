@@ -23,7 +23,6 @@ use clap::{Args, Parser, Subcommand};
 
 use crate::config::{Clock, Config, Named};
 use crate::events::Events;
-use crate::geo::Geodetic;
 use crate::receiver::Receiver;
 
 const BAUD: u32 = 9600;
@@ -67,9 +66,6 @@ enum Command {
     Dump,
     /// Save every setting to the receiver's nonvolatile memory (`@@Sm`).
     Save(Send),
-    /// The hold position.
-    #[command(subcommand)]
-    Position(PositionCommand),
     /// Start an auto-survey (`@@Gd` 3), which ends in position hold.
     Survey {
         #[command(flatten)]
@@ -90,36 +86,6 @@ enum Command {
     Id,
 }
 
-#[derive(Debug, Subcommand)]
-enum PositionCommand {
-    /// Distances between `@@As`, the held position and the antenna's.
-    Show,
-    /// Hold at a position from the command line or the antenna's.
-    Set {
-        #[command(flatten)]
-        source: PositionSource,
-        #[command(flatten)]
-        send: Send,
-    },
-}
-
-#[derive(Debug, Args)]
-#[group(required = true, multiple = true)]
-struct PositionSource {
-    /// Degrees north.
-    #[arg(long, requires_all = ["longitude", "height"], conflicts_with = "from_config", allow_negative_numbers = true)]
-    latitude: Option<f64>,
-    /// Degrees east.
-    #[arg(long, requires_all = ["latitude", "height"], allow_negative_numbers = true)]
-    longitude: Option<f64>,
-    /// Meters above the WGS 84 ellipsoid.
-    #[arg(long, requires_all = ["latitude", "longitude"], allow_negative_numbers = true)]
-    height: Option<f64>,
-    /// The antenna's position: `--antenna`'s, else the clock's.
-    #[arg(long)]
-    from_config: bool,
-}
-
 #[derive(Debug, Args)]
 struct Send {
     /// Send; without it, only show what would be sent.
@@ -138,8 +104,8 @@ fn main() -> ExitCode {
     }
 }
 
-/// The config, required for `check`, `set`, `dump`, `position set --from-config`,
-/// `--serial` and `--antenna`; otherwise read if there.
+/// The config, required for `check`, `set`, `dump`, `--serial` and
+/// `--antenna`; otherwise read if there.
 fn load_config(cli: &Cli, required: bool) -> Result<Option<Config>> {
     let path = match &cli.config {
         Some(path) => path.clone(),
@@ -151,16 +117,7 @@ fn load_config(cli: &Cli, required: bool) -> Result<Option<Config>> {
 fn run(cli: Cli) -> Result<bool> {
     let required = cli.serial.is_some()
         || cli.antenna.is_some()
-        || matches!(
-            &cli.command,
-            Command::Check
-                | Command::Set { .. }
-                | Command::Dump
-                | Command::Position(PositionCommand::Set {
-                    source: PositionSource { from_config: true, .. },
-                    ..
-                })
-        );
+        || matches!(&cli.command, Command::Check | Command::Set { .. } | Command::Dump);
     let config = load_config(&cli, required)?;
     let named = match (&cli.device, cli.serial) {
         (Some(device), _) => Named::Device(device),
@@ -210,26 +167,6 @@ fn run(cli: Cli) -> Result<bool> {
                 println!("would send @@Sm 1; --yes sends it");
                 Ok(true)
             }
-        }
-        Command::Position(PositionCommand::Show) => {
-            commands::position_show(&mut receiver, sited).map(|()| true)
-        }
-        Command::Position(PositionCommand::Set { source, send }) => {
-            let position = match source {
-                PositionSource { from_config: true, .. } => {
-                    sited.context("no antenna: give --antenna or a [[clock]]'s antenna")?.position
-                }
-                PositionSource {
-                    latitude: Some(latitude_deg),
-                    longitude: Some(longitude_deg),
-                    height: Some(ellipsoid_height_m),
-                    ..
-                } => Geodetic { latitude_deg, longitude_deg, ellipsoid_height_m }.to_position()?,
-                PositionSource { .. } => {
-                    bail!("give --latitude, --longitude and --height, or --from-config")
-                }
-            };
-            commands::position_set(&mut receiver, position, send.yes)
         }
         Command::Survey { send, wait } => commands::survey(&mut receiver, send.yes, wait),
         Command::Status => commands::status(&mut receiver),
