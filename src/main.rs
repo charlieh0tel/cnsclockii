@@ -42,9 +42,6 @@ struct Cli {
     /// The config's `[[clock]]` with this serial number.
     #[arg(long, global = true, conflicts_with = "device")]
     serial: Option<u32>,
-    /// The config's `[[antenna]]` with this name, in place of the clock's.
-    #[arg(long, global = true)]
-    antenna: Option<String>,
     #[command(subcommand)]
     command: Command,
 }
@@ -52,9 +49,11 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Every setting against the config, the hold and the antenna's position.
-    Check,
+    Check(Pick),
     /// Show the settings and antenna position that differ from the config; with --yes, set and save them.
     Set {
+        #[command(flatten)]
+        pick: Pick,
         #[command(flatten)]
         send: Send,
         /// First `@@Cf` (set to defaults) and `@@Gb` (the date and time,
@@ -63,7 +62,7 @@ enum Command {
         reset: bool,
     },
     /// The receiver's settings as the config's; `@@Az` split as the config and antenna split it.
-    Dump,
+    Dump(Pick),
     /// Fix, satellites, antenna, Time RAIM, clock and time, once.
     Status,
     /// A line a second; flags the hold lost, a Time RAIM alarm, an antenna fault.
@@ -74,6 +73,24 @@ enum Command {
     },
     /// The receiver's identity (`@@Cj`).
     Id,
+}
+
+/// Which antenna, for the commands that use one.
+#[derive(Debug, Args)]
+struct Pick {
+    /// The config's `[[antenna]]` with this name, in place of the clock's.
+    #[arg(long)]
+    antenna: Option<String>,
+}
+
+impl Command {
+    /// The antenna `--antenna` names, if this command takes one.
+    fn antenna(&self) -> Option<&str> {
+        match self {
+            Self::Check(pick) | Self::Set { pick, .. } | Self::Dump(pick) => pick.antenna.as_deref(),
+            Self::Status | Self::Watch { .. } | Self::Id => None,
+        }
+    }
 }
 
 #[derive(Debug, Args)]
@@ -94,8 +111,8 @@ fn main() -> ExitCode {
     }
 }
 
-/// The config, required for `check`, `set`, `dump`, `--serial` and
-/// `--antenna`; otherwise read if there.
+/// The config, required for `check`, `set`, `dump` and `--serial`;
+/// otherwise read if there.
 fn load_config(cli: &Cli, required: bool) -> Result<Option<Config>> {
     let path = match &cli.config {
         Some(path) => path.clone(),
@@ -106,8 +123,7 @@ fn load_config(cli: &Cli, required: bool) -> Result<Option<Config>> {
 
 fn run(cli: Cli) -> Result<bool> {
     let required = cli.serial.is_some()
-        || cli.antenna.is_some()
-        || matches!(&cli.command, Command::Check | Command::Set { .. } | Command::Dump);
+        || matches!(&cli.command, Command::Check(_) | Command::Set { .. } | Command::Dump(_));
     let config = load_config(&cli, required)?;
     let named = match (&cli.device, cli.serial) {
         (Some(device), _) => Named::Device(device),
@@ -135,17 +151,18 @@ fn run(cli: Cli) -> Result<bool> {
     let mut receiver = Receiver::new(port, events);
     // `--antenna`'s, else the clock's, if one is chosen.
     let antenna = match &config {
-        Some(config) => config
-            .antenna_of(cli.antenna.as_deref(), clock.as_ref().and_then(|c| c.as_ref().ok().copied()))?,
+        Some(config) => {
+            config.antenna_of(cli.command.antenna(), clock.as_ref().and_then(|c| c.as_ref().ok().copied()))?
+        }
         None => None,
     };
     let sited = commands::sited(antenna)?;
     let needed = || config.as_ref().context("this needs the config");
     let wanted = || -> Result<config::Wanted> { needed()?.wanted(chosen()?, antenna) };
     match cli.command {
-        Command::Check => commands::check(&mut receiver, &wanted()?, sited),
-        Command::Set { send, reset } => commands::set(&mut receiver, &wanted()?, sited, send.yes, reset),
-        Command::Dump => {
+        Command::Check(_) => commands::check(&mut receiver, &wanted()?, sited),
+        Command::Set { send, reset, .. } => commands::set(&mut receiver, &wanted()?, sited, send.yes, reset),
+        Command::Dump(_) => {
             let settings = &needed()?.settings;
             print!("{}", commands::dump(&mut receiver, chosen()?.internal_delay()?, settings, antenna)?);
             Ok(true)
