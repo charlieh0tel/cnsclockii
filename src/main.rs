@@ -54,7 +54,7 @@ struct Cli {
 enum Command {
     /// Every setting against the config, the hold and the antenna's position.
     Check,
-    /// Show the settings that differ from the config; with --yes, set and save them.
+    /// Show the settings and antenna position that differ from the config; with --yes, set and save them.
     Set {
         #[command(flatten)]
         send: Send,
@@ -197,7 +197,7 @@ fn run(cli: Cli) -> Result<bool> {
     let wanted = || -> Result<config::Wanted> { needed()?.wanted(chosen()?, antenna) };
     match cli.command {
         Command::Check => commands::check(&mut receiver, &wanted()?, sited),
-        Command::Set { send, reset } => commands::set(&mut receiver, &wanted()?, send.yes, reset),
+        Command::Set { send, reset } => commands::set(&mut receiver, &wanted()?, sited, send.yes, reset),
         Command::Dump => {
             let settings = &needed()?.settings;
             print!("{}", commands::dump(&mut receiver, chosen()?.internal_delay()?, settings, antenna)?);

@@ -155,27 +155,31 @@ pub(crate) fn check<P: Port>(
     let differ = count(&settings(receiver, wanted, Apply::Report)?, Outcome::Differs);
     let status = receiver.status()?;
     print_hold(&status);
-    let mut position_ok = true;
-    match sited {
-        Some(Sited { antenna, position }) => {
-            let hold = Position::from(receiver.query::<HoldPosition>()?);
-            position_ok = hold.near(&position);
-            println!(
-                "@@As position-hold position: {} antenna {antenna}'s",
-                if position_ok { "as" } else { "DIFFERS from" }
-            );
-            if !position_ok {
-                print_offset(&format!("  @@As from antenna {antenna}"), hold, position);
-            }
-            print_offset(
-                &format!("held position from antenna {antenna}"),
-                status.unfiltered.into(),
-                position,
-            );
+    let position_ok = match sited {
+        Some(sited) => placed_at(receiver, sited, &status)?,
+        None => {
+            println!("@@As position-hold position: no antenna, not checked");
+            true
         }
-        None => println!("@@As position-hold position: no antenna, not checked"),
-    }
+    };
     Ok(differ == 0 && holding(status.receiver_status) && position_ok)
+}
+
+/// Whether `@@As` is the antenna's position, said with how far the
+/// receiver holds from it.
+fn placed_at<P: Port>(receiver: &mut Receiver<P>, sited: Sited<'_>, status: &PositionStatus) -> Result<bool> {
+    let Sited { antenna, position } = sited;
+    let hold = Position::from(receiver.query::<HoldPosition>()?);
+    let placed = hold.near(&position);
+    println!(
+        "@@As position-hold position: {} antenna {antenna}'s",
+        if placed { "as" } else { "DIFFERS from" }
+    );
+    if !placed {
+        print_offset(&format!("  @@As from antenna {antenna}"), hold, position);
+    }
+    print_offset(&format!("held position from antenna {antenna}"), status.unfiltered.into(), position);
+    Ok(placed)
 }
 
 /// The host's time now, as `@@Gb` takes it: UTC.
@@ -225,7 +229,7 @@ fn reset<P: Port>(receiver: &mut Receiver<P>, send: bool) -> Result<()> {
         return Ok(());
     }
     receiver.reset()?;
-    println!("@@Cf set to defaults: done; position hold is off until `position set`");
+    println!("@@Cf set to defaults: done; position hold is off");
     let time = host_time()?;
     let answer = receiver.set(&time)?;
     let (id, meaning) = (CombinedTime::ID, CombinedTime::MEANING);
@@ -241,11 +245,14 @@ fn reset<P: Port>(receiver: &mut Receiver<P>, send: bool) -> Result<()> {
     Ok(())
 }
 
-/// `set`: the settings that differ, shown or sent; saved if any were sent.
-/// With `reset`, the receiver is reset first, and its date set.
+/// `set`: the settings that differ, and, if there is an antenna, its
+/// position unless the receiver holds there, shown or sent; saved if any
+/// were sent.  With `reset`, the receiver is reset first, and its date
+/// set.  False if sent but not holding.
 pub(crate) fn set<P: Port>(
     receiver: &mut Receiver<P>,
     wanted: &Wanted,
+    sited: Option<Sited<'_>>,
     send: bool,
     with_reset: bool,
 ) -> Result<bool> {
@@ -255,10 +262,26 @@ pub(crate) fn set<P: Port>(
     let apply = if send { Apply::Send } else { Apply::Show };
     let outcomes = settings(receiver, wanted, apply)?;
     // After `@@Cf` the defaults are kept too: it cleared what was saved.
-    if count(&outcomes, Outcome::Sent) > 0 || send && with_reset {
-        return keep(receiver);
+    let mut sent = count(&outcomes, Outcome::Sent) > 0 || send && with_reset;
+    let mut differ = count(&outcomes, Outcome::Differs);
+    let mut held = true;
+    if let Some(sited) = sited {
+        let status = receiver.status()?;
+        print_hold(&status);
+        if !(placed_at(receiver, sited, &status)? && holding(status.receiver_status)) {
+            if send {
+                held = hold_at(receiver, sited.position)?;
+                sent = true;
+            } else {
+                println!("  would send {HOLD_SEQUENCE}");
+                differ += 1;
+            }
+        }
     }
-    match count(&outcomes, Outcome::Differs) {
+    if sent {
+        return Ok(keep(receiver)? && held);
+    }
+    match differ {
         0 => println!("nothing to set"),
         differ => println!("{differ} to set; --yes sends them and saves"),
     }
@@ -341,14 +364,23 @@ pub(crate) fn position_set<P: Port>(
     position: Position,
     send: bool,
 ) -> Result<bool> {
-    let hold = position.hold().context("position outside the receiver's ranges")?;
     if !send {
-        println!(
-            "would send @@Gd 0 (hold off; @@As is taken only then), @@As (the position, GPS height), @@Gd 1, then @@Sm 1"
-        );
+        println!("would send {HOLD_SEQUENCE}, then @@Sm 1");
         println!("--yes sends them");
         return Ok(true);
     }
+    let held = hold_at(receiver, position)?;
+    Ok(keep(receiver)? && held)
+}
+
+/// What [`hold_at`] sends.
+const HOLD_SEQUENCE: &str =
+    "@@Gd 0 (hold off; @@As is taken only then), @@As (the position, GPS height), @@Gd 1";
+
+/// Hold off, `@@As`, hold on, and wait for the hold; false if no
+/// satellite is tracked to show it.
+fn hold_at<P: Port>(receiver: &mut Receiver<P>, position: Position) -> Result<bool> {
+    let hold = position.hold().context("position outside the receiver's ranges")?;
     // `@@Gd`'s answers are not trusted: after a power cycle the CNS's
     // receiver reads 0 while it holds.  The mode is read from `@@Ha`.
     // Hold is sent once hold is off, whether or not `@@As` took, so a
@@ -364,14 +396,13 @@ pub(crate) fn position_set<P: Port>(
         Waited::TimedOut(status) if status.tracked == 0 => {
             print_hold(&status);
             println!("@@Gd answered position hold: it holds once it tracks satellites");
-            keep(receiver)?;
             return Ok(false);
         }
         Waited::TimedOut(status) => bail!(no_status(receiver, "position hold", &status)),
     };
     print_hold(&status);
     print_offset("held position from @@As", status.unfiltered.into(), position);
-    keep(receiver)
+    Ok(true)
 }
 
 /// `@@As`, checked against its answer.
@@ -754,7 +785,7 @@ mod tests {
         let mut v = values(&w);
         v.insert(AY_PULSE_OFFSET, other_pulse_offset());
         let mut r = m12(v, true);
-        assert!(set(&mut r, &w, true, false).expect("runs"));
+        assert!(set(&mut r, &w, None, true, false).expect("runs"));
         assert_eq!(r.port().commands, [AY_PULSE_OFFSET]);
         assert!(check(&mut r, &w, at(HELD)).expect("runs"));
         assert!(status(&mut r).expect("runs"));
@@ -769,14 +800,14 @@ mod tests {
         let mut v = values(&w);
         v.insert(AY_PULSE_OFFSET, other_pulse_offset());
         let mut r = m12(v.clone(), true);
-        assert!(set(&mut r, &w, false, true).expect("runs"));
+        assert!(set(&mut r, &w, None, false, true).expect("runs"));
         assert!(r.port().commands.is_empty());
-        assert!(set(&mut r, &w, true, true).expect("runs"));
+        assert!(set(&mut r, &w, None, true, true).expect("runs"));
         assert_eq!(r.port().commands, [CF_SET_TO_DEFAULTS, GB_COMBINED_TIME, AY_PULSE_OFFSET]);
         let mut ssr = receiver(v, true);
-        assert!(set(&mut ssr, &w, false, true).expect("runs"));
+        assert!(set(&mut ssr, &w, None, false, true).expect("runs"));
         assert!(ssr.port().commands.is_empty());
-        assert!(set(&mut ssr, &w, true, true).expect("runs"));
+        assert!(set(&mut ssr, &w, None, true, true).expect("runs"));
         assert_eq!(
             ssr.port().commands,
             [
@@ -839,7 +870,7 @@ mod tests {
         let mut v = values(&w);
         v.insert(AY_PULSE_OFFSET, other_pulse_offset());
         let mut r = receiver(v, true);
-        assert!(set(&mut r, &w, false, false).expect("runs"));
+        assert!(set(&mut r, &w, None, false, false).expect("runs"));
         assert!(r.port().commands.is_empty());
     }
 
@@ -850,7 +881,7 @@ mod tests {
         v.insert(AY_PULSE_OFFSET, other_pulse_offset());
         v.insert(GF_TIME_RAIM_ALARM, data(&TimeRaimAlarm::new(OTHER_ALARM_LIMIT).expect("in range")));
         let mut r = receiver(v, true);
-        assert!(set(&mut r, &w, true, false).expect("runs"));
+        assert!(set(&mut r, &w, None, true, false).expect("runs"));
         assert_eq!(r.port().commands, [AY_PULSE_OFFSET, GF_TIME_RAIM_ALARM, SM_SAVE_CONFIGURATION]);
         assert!(r.port().saved);
     }
@@ -863,7 +894,7 @@ mod tests {
         let mut r = receiver(v.clone(), true);
         assert!(!check(&mut r, &w, None).expect("runs"));
         assert!(r.port().commands.is_empty());
-        assert!(set(&mut r, &w, true, false).expect("runs"));
+        assert!(set(&mut r, &w, None, true, false).expect("runs"));
         assert_eq!(r.port().commands, [GF_TIME_RAIM_ALARM, SM_SAVE_CONFIGURATION]);
         assert!(check(&mut r, &w, None).expect("runs"));
     }
@@ -872,7 +903,7 @@ mod tests {
     fn set_with_nothing_to_set_does_not_save() {
         let w = wanted();
         let mut r = receiver(values(&w), true);
-        assert!(set(&mut r, &w, true, false).expect("runs"));
+        assert!(set(&mut r, &w, None, true, false).expect("runs"));
         assert!(r.port().commands.is_empty());
     }
 
@@ -885,10 +916,33 @@ mod tests {
         let path = dir.join("events.log");
         let mut r =
             logging_receiver(v, true, Events::to_file(path.clone()), Some((AY_PULSE_OFFSET, Fault::Silent)));
-        assert!(set(&mut r, &w, true, false).is_err());
+        assert!(set(&mut r, &w, None, true, false).is_err());
         let text = std::fs::read_to_string(&path).expect("reads");
         assert!(text.contains("@@Ay") && text.contains("FAILED"), "{text}");
         std::fs::remove_dir_all(dir).expect("cleans up");
+    }
+
+    #[test]
+    fn set_holds_at_the_antenna_unless_it_holds_there() {
+        let w = wanted();
+        let mut there = receiver(values(&w), true);
+        assert!(set(&mut there, &w, at(HELD), true, false).expect("runs"));
+        assert!(there.port().commands.is_empty());
+        let target =
+            Position { latitude: MilliArcSeconds(1), longitude: MilliArcSeconds(2), height: Centimeters(3) };
+        let mut shown = receiver(values(&w), true);
+        assert!(set(&mut shown, &w, at(target), false, false).expect("runs"));
+        assert!(shown.port().commands.is_empty());
+        let mut r = receiver(values(&w), true);
+        assert!(set(&mut r, &w, at(target), true, false).expect("runs"));
+        assert_eq!(
+            r.port().commands,
+            [GD_POSITION_CONTROL, AS_HOLD_POSITION, GD_POSITION_CONTROL, SM_SAVE_CONFIGURATION]
+        );
+        assert_eq!(r.port().held, target);
+        let mut not_holding = receiver(values(&w), false);
+        assert!(set(&mut not_holding, &w, at(HELD), true, false).expect("runs"));
+        assert!(not_holding.port().holding);
     }
 
     #[test]
@@ -981,12 +1035,12 @@ mod tests {
         v.insert(SC_SET_CONSTELLATION, other_constellations());
         let mut ssr = receiver(v.clone(), true);
         assert!(!check(&mut ssr, &w, at(HELD)).expect("runs"));
-        assert!(set(&mut ssr, &w, true, false).expect("runs"));
+        assert!(set(&mut ssr, &w, None, true, false).expect("runs"));
         assert_eq!(ssr.port().commands, [SC_SET_CONSTELLATION, SM_SAVE_CONFIGURATION]);
         assert!(check(&mut ssr, &w, at(HELD)).expect("runs"));
         let mut r = m12(v, true);
         assert!(check(&mut r, &w, at(HELD)).expect("runs"));
-        assert!(set(&mut r, &w, true, false).expect("runs"));
+        assert!(set(&mut r, &w, None, true, false).expect("runs"));
         assert!(r.port().commands.is_empty());
         let text = dump(&mut r, internal(), &settings(), Some(&antenna())).expect("runs");
         assert!(!text.contains("constellations"));
