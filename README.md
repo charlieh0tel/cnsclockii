@@ -61,8 +61,9 @@ ellipsoid_height_m = 0.0        # above the WGS 84 ellipsoid, not MSL
 cable_delay_ns = 60             # @@Az; optional, left out it is not removed
 ```
 
-A clock's antenna is `--antenna`'s, else its `[[clock]]`'s `antenna`.
-With none, its position is left alone and no antenna cable is removed.
+For `check`, `set` and `dump`, a clock's antenna is `--antenna`'s, else
+its `[[clock]]`'s `antenna`.  With none, its position is left alone and
+no antenna cable is removed.
 
 `@@Az` is the sum of the clock's internal receiver delay (antenna input
 to either 1PPS connector), the measurement cable delay from the 1PPS
