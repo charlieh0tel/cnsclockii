@@ -64,8 +64,6 @@ enum Command {
     },
     /// The receiver's settings as the config's; `@@Az` split as the config and antenna split it.
     Dump,
-    /// Save every setting to the receiver's nonvolatile memory (`@@Sm`).
-    Save(Send),
     /// Start an auto-survey (`@@Gd` 3), which ends in position hold.
     Survey {
         #[command(flatten)]
@@ -159,14 +157,6 @@ fn run(cli: Cli) -> Result<bool> {
             let settings = &needed()?.settings;
             print!("{}", commands::dump(&mut receiver, chosen()?.internal_delay()?, settings, antenna)?);
             Ok(true)
-        }
-        Command::Save(send) => {
-            if send.yes {
-                commands::save(&mut receiver)
-            } else {
-                println!("would send @@Sm 1; --yes sends it");
-                Ok(true)
-            }
         }
         Command::Survey { send, wait } => commands::survey(&mut receiver, send.yes, wait),
         Command::Status => commands::status(&mut receiver),

@@ -13,7 +13,7 @@ Tested on one CNS Clock II only: Rev M (manual, p. 124), with an
 SSR-M8F+ (`@@Cj`: FW V3.54, 15-Feb-22).  The manual (p. 3) lists other
 receivers, none tested: Motorola Oncore M12+(T), i-Lotus M12M, Synergy
 SSR-M8T, Synergy SSR-M8M.  `@@Sm` is an SSR-M8 extension (p. 73):
-`set --yes`, `save --yes` and
+`set --yes` and
 `survey --yes --wait` need an SSR-M8.  So is `@@Sc` (p. 74): on any
 other receiver `check` and `set` show `constellations` as "not on an
 M12+".
@@ -125,7 +125,6 @@ had changes (`build.rs`).
 | `check` | each setting against the config, `@@Ha`'s hold (says when no satellite is tracked), and `@@As` against the antenna's position if there is an antenna, with the distances between the three; exit 1 on a difference |
 | `set [--reset] [--yes]` | the commands for each setting that differs, or reads a value the guide does not define, and, with an antenna, unless the receiver holds at its position, `@@Gd` 0, `@@As`, `@@Gd` 1 (sent even if `@@As` fails), then a 30 s wait for the hold (with no satellite tracked, `@@Ha` shows acquiring, held or not: it says so and exits 1); `--yes` sends them, checks each answer and, if any was sent or after `--reset`, saves (`@@Sm` 1); `--reset` first sends `@@Cf` and `@@Gb`, and on an SSR-M8 streams again what it streamed |
 | `dump` | the receiver's settings as `[settings]`; needs the config to split `@@Az` |
-| `save [--yes]` | `@@Sm` 1; exit 1 on a receiver without it |
 | `survey [--yes] [--wait]` | `@@Gd` 3, waits for `@@Ha` to show the auto-survey (10,000 fixes, about 2.8 h) ending in hold; `--wait` follows it and saves |
 | `status` | fix, satellites, antenna, Time RAIM, clock and time from one `@@Ha` and `@@Hn`; the receiver's time against the host's, both as UTC |
 | `watch [--count N]` | a line a second; flags the hold lost or regained, a Time RAIM alarm, an antenna fault |

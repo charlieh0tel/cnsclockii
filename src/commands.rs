@@ -288,27 +288,20 @@ pub(crate) fn set<P: Port>(
     Ok(true)
 }
 
-/// After a change: saved if the receiver has `@@Sm`, else said to last
-/// only as long as its power.
+/// After a change: `@@Sm` 1 if the receiver has it, else said to last
+/// only as long as its power; false if not saved.
 fn keep<P: Port>(receiver: &mut Receiver<P>) -> Result<bool> {
     match receiver.kind()? {
-        Kind::SsrM8 => save(receiver),
+        Kind::SsrM8 => {
+            let saved = receiver.save()?;
+            println!("@@Sm save: {}", if saved { "saved" } else { "NOT SAVED" });
+            Ok(saved)
+        }
         Kind::Other => {
             println!("{NO_SAVE}; the change lasts while it has power or backup power");
             Ok(true)
         }
     }
-}
-
-/// `save`: `@@Sm` 1; false if not saved or the receiver has no `@@Sm`.
-pub(crate) fn save<P: Port>(receiver: &mut Receiver<P>) -> Result<bool> {
-    if receiver.kind()? == Kind::Other {
-        println!("{NO_SAVE}");
-        return Ok(false);
-    }
-    let saved = receiver.save()?;
-    println!("@@Sm save: {}", if saved { "saved" } else { "NOT SAVED" });
-    Ok(saved)
 }
 
 /// `dump`: the receiver's settings as the config's, `@@Az` split as
@@ -434,7 +427,7 @@ pub(crate) fn survey<P: Port>(receiver: &mut Receiver<P>, send: bool, wait: bool
         bail!(no_status(receiver, "auto-survey", &status));
     }
     if !wait {
-        println!("surveying; `status` follows it, `save --yes` once it holds");
+        println!("surveying; `status` follows it");
         return Ok(true);
     }
     let start = Instant::now();
@@ -632,7 +625,7 @@ mod tests {
 
     use super::{
         Antenna, Duration, InternalDelay, Position, Receiver, Settings, SettingsTable, Sited, Wanted, check,
-        dump, receiver_utc, save, set, status, survey, watch,
+        dump, receiver_utc, set, status, survey, watch,
     };
     use crate::events::Events;
     use crate::m12::tests::{GPS_LESS_UTC_S, GPS_PARAMETERS, HELD_STATUS, ha_data};
@@ -760,7 +753,6 @@ mod tests {
         assert!(check(&mut r, &w, at(HELD)).expect("runs"));
         assert!(status(&mut r).expect("runs"));
         assert!(watch(&mut r, Some(2)).expect("runs"));
-        assert!(!save(&mut r).expect("runs"));
         assert_eq!(r.port().commands, [AY_PULSE_OFFSET]);
     }
 
