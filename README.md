@@ -123,7 +123,7 @@ had changes (`build.rs`).
 | Command | Does |
 | ------- | ---- |
 | `check` | each setting against the config, `@@Ha`'s hold (says when no satellite is tracked), and `@@As` against the antenna's position if there is an antenna; exit 1 on a difference |
-| `set [--reset] [--yes]` | the commands for each setting that differs, or reads a value the guide does not define; `--yes` sends them, checks each answer and, if any was sent or after `--reset`, saves (`@@Sm` 1); `--reset` first sends `@@Cf` and `@@Gb`, and on an SSR-M8 streams again what it streamed |
+| `set [--reset] [--yes]` | the commands for each setting that differs, or reads a value the guide does not define, and, with an antenna, `position set`'s for its position unless the receiver holds at it; `--yes` sends them, checks each answer and, if any was sent or after `--reset`, saves (`@@Sm` 1); `--reset` first sends `@@Cf` and `@@Gb`, and on an SSR-M8 streams again what it streamed |
 | `dump` | the receiver's settings as `[settings]`; needs the config to split `@@Az` |
 | `save [--yes]` | `@@Sm` 1; exit 1 on a receiver without it |
 | `position show` | distances between `@@As`, the held position and the antenna's |
