@@ -76,7 +76,7 @@ charlieh0tel/apt-repo (its `README.md`, "Adding a source repo"):
 
 - This repository must be public: apt-repo fetches each source
   repository's latest release with its own `GITHUB_TOKEN`, which cannot
-  read a private repository.  cnsclockii is private.
+  read a private repository.
 - After the first release, a line in apt-repo's `packages.tsv`:
   `charlieh0tel/cnsclockii`, `cnsclockii`, a description, tab-separated;
   then its `./update-packages.sh`.

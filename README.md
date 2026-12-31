@@ -81,7 +81,7 @@ commands that need no settings; those also run without a config.
 ## Install
 
 From the APT repository (github.com/charlieh0tel/apt-repo, "Adding the
-repository to a host") once cnsclockii is listed there:
+repository to a host"):
 
 ```sh
 sudo apt-get install cnsclockii
