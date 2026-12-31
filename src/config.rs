@@ -1,7 +1,7 @@
 //! The private config: the events log, the clocks it may be run on, the
 //! settings they should have and the antennas, each with its position and
 //! cable delay.  It is kept outside every repository (default
-//! `~/.config/bench/cnsclockii.toml`).
+//! `~/.config/cnsclockii/config.toml`).
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -496,13 +496,13 @@ impl Settings {
     }
 }
 
-/// `$XDG_CONFIG_HOME/bench/cnsclockii.toml`, else `~/.config/bench/cnsclockii.toml`.
+/// `$XDG_CONFIG_HOME/cnsclockii/config.toml`, else `~/.config/cnsclockii/config.toml`.
 pub(crate) fn default_path() -> Result<PathBuf> {
     let base = match std::env::var_os("XDG_CONFIG_HOME") {
         Some(dir) if !dir.is_empty() => PathBuf::from(dir),
         _ => PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?).join(".config"),
     };
-    Ok(base.join("bench").join("cnsclockii.toml"))
+    Ok(base.join("cnsclockii").join("config.toml"))
 }
 
 pub(crate) fn load(path: &Path) -> Result<Config> {

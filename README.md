@@ -27,12 +27,12 @@ every commit.  `audit.yml`: `cargo audit`, weekly and on a change to
 ## Config
 
 A private file outside every repository, default
-`$XDG_CONFIG_HOME/bench/cnsclockii.toml`, else `~/.config/bench/cnsclockii.toml`
+`$XDG_CONFIG_HOME/cnsclockii/config.toml`, else `~/.config/cnsclockii/config.toml`
 (`--config` for another).  `dump` writes its `[settings]` table and, as a
 comment, what `@@Az` leaves for the antenna cable.
 
 ```toml
-events = "/home/USER/.local/state/bench/cnsclockii-events.log"
+events = "/home/USER/.local/state/cnsclockii/events.log"
 
 [[clock]]                       # one per clock
 serial = 404426                 # the clock's, not @@Cj's: its internal delay
