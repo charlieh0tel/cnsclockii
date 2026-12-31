@@ -1,3 +1,9 @@
+cnsclockii (0.1.5-1) unstable; urgency=low
+
+  * Built on gps-wire 0.5.0; no change in behavior.
+
+ -- Christopher Hoover <ch@murgatroid.com>  Thu, 31 Dec 2026 11:00:21 -0800
+
 cnsclockii (0.1.4-1) unstable; urgency=low
 
   * The udev rule gives ftdi_sio USB ID 0403:eda8, which some clocks
