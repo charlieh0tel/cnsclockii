@@ -192,11 +192,11 @@ fn run(cli: Cli) -> Result<bool> {
             .antenna_of(cli.antenna.as_deref(), clock.as_ref().and_then(|c| c.as_ref().ok().copied()))?,
         None => None,
     };
-    let configured = commands::antenna_position(antenna)?;
+    let sited = commands::sited(antenna)?;
     let needed = || config.as_ref().context("this needs the config");
     let wanted = || -> Result<config::Wanted> { needed()?.wanted(chosen()?, antenna) };
     match cli.command {
-        Command::Check => commands::check(&mut receiver, &wanted()?, configured),
+        Command::Check => commands::check(&mut receiver, &wanted()?, sited),
         Command::Set { send, reset } => commands::set(&mut receiver, &wanted()?, send.yes, reset),
         Command::Dump => {
             let settings = &needed()?.settings;
@@ -212,12 +212,12 @@ fn run(cli: Cli) -> Result<bool> {
             }
         }
         Command::Position(PositionCommand::Show) => {
-            commands::position_show(&mut receiver, configured).map(|()| true)
+            commands::position_show(&mut receiver, sited).map(|()| true)
         }
         Command::Position(PositionCommand::Set { source, send }) => {
             let position = match source {
                 PositionSource { from_config: true, .. } => {
-                    configured.context("no antenna: give --antenna or a [[clock]]'s antenna")?
+                    sited.context("no antenna: give --antenna or a [[clock]]'s antenna")?.position
                 }
                 PositionSource {
                     latitude: Some(latitude_deg),
