@@ -32,8 +32,8 @@ const PORT_READ_TIMEOUT: Duration = Duration::from_millis(200);
 #[derive(Debug, Parser)]
 #[command(version = env!("CNSCLOCKII_VERSION"), about = "The CNS Clock II's GPS receiver: check, set and hold it")]
 struct Cli {
-    /// The private config (default: `$XDG_CONFIG_HOME/bench/cnsclockii.toml`, else
-    /// `~/.config/bench/cnsclockii.toml`).
+    /// The private config (default: `$XDG_CONFIG_HOME/cnsclockii/config.toml`, else
+    /// `~/.config/cnsclockii/config.toml`).
     #[arg(long, global = true)]
     config: Option<PathBuf>,
     /// The receiver's serial port, in place of the config's.
