@@ -16,8 +16,10 @@ use motorola_oncore::m12::setting::{
 };
 use motorola_oncore::values::{AtmosphericCorrection, PulseMode};
 use serde::{Deserialize, Serialize};
+use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, value};
 
 use crate::geo::Geodetic;
+use crate::m12::Position;
 use crate::m12::{NANOSECONDS_PER_HUNDRED, Show};
 use crate::revision::{Revision, by_serial};
 
@@ -505,6 +507,58 @@ pub(crate) fn default_path() -> Result<PathBuf> {
     Ok(base.join("cnsclockii").join("config.toml"))
 }
 
+/// What `antenna set` did to the config.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Edited {
+    Added,
+    Moved { from: Position, to: Position },
+}
+
+/// `antenna set`: `name`'s position, and its cable delay if given, written
+/// into the config at `path`, a new `[[antenna]]` if none has that name.
+/// Comments and layout are kept; the config is checked before it is
+/// written, and replaced whole.
+pub(crate) fn set_antenna(
+    path: &Path,
+    name: &str,
+    at: Geodetic,
+    cable_delay_ns: Option<u32>,
+) -> Result<Edited> {
+    let old = load(path)?;
+    let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let mut doc: DocumentMut = text.parse().with_context(|| format!("parsing {}", path.display()))?;
+    let antennas = doc
+        .entry("antenna")
+        .or_insert(Item::ArrayOfTables(ArrayOfTables::new()))
+        .as_array_of_tables_mut()
+        .context("antenna is not [[antenna]]")?;
+    let named = |table: &Table| table.get("name").and_then(Item::as_str) == Some(name);
+    if !antennas.iter().any(named) {
+        let mut table = Table::new();
+        table["name"] = value(name);
+        antennas.push(table);
+    }
+    let table = antennas.iter_mut().find(|table| named(table)).context("the [[antenna]] just added")?;
+    table["latitude_deg"] = value(at.latitude_deg);
+    table["longitude_deg"] = value(at.longitude_deg);
+    table["ellipsoid_height_m"] = value(at.ellipsoid_height_m);
+    if let Some(delay) = cable_delay_ns {
+        table["cable_delay_ns"] = value(i64::from(delay));
+    }
+    let edited = doc.to_string();
+    let new: Config = toml::from_str(&edited).context("the edited config")?;
+    new.check().with_context(|| format!("antenna {name}"))?;
+    let temporary = path.with_extension("toml.new");
+    std::fs::write(&temporary, edited).with_context(|| format!("writing {}", temporary.display()))?;
+    std::fs::set_permissions(&temporary, std::fs::metadata(path)?.permissions())?;
+    std::fs::rename(&temporary, path).with_context(|| format!("replacing {}", path.display()))?;
+    let to = new.antenna(name)?.geodetic().to_position()?;
+    Ok(match old.antenna(name) {
+        Ok(antenna) => Edited::Moved { from: antenna.geodetic().to_position()?, to },
+        Err(_) => Edited::Added,
+    })
+}
+
 pub(crate) fn load(path: &Path) -> Result<Config> {
     let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     let config: Config = toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
@@ -523,6 +577,7 @@ mod tests {
         ConstellationName, HundredNanoseconds, InternalDelay, Named, Nanoseconds, PulseOffset, Settings,
         TimeRaimAlarm, constellation_mode, constellation_names,
     };
+    use super::{Edited, Geodetic, set_antenna};
 
     fn cable_delay(ns: u32) -> CableDelay {
         CableDelay::new(Nanoseconds(ns)).expect("in range")
@@ -639,7 +694,7 @@ ellipsoid_height_m = 31.0
         assert_eq!(name(Some(MAST), Some(rev_m)), Some(MAST));
         assert_eq!(name(None, Some(rev_e)), None);
         assert_eq!(name(Some(ROOF), None), Some(ROOF));
-        assert!(config.antenna_of(Some("attic"), Some(rev_m)).is_err());
+        assert!(config.antenna_of(Some(ATTIC), Some(rev_m)).is_err());
         let mast = config.antenna(MAST).expect("there");
         assert_eq!(
             config.wanted(rev_m, Some(mast)).expect("valid").cable_delays.total(),
@@ -745,6 +800,39 @@ ellipsoid_height_m = 31.0
         assert!(serial(rev_m, &[REV_E_DEVICE]).is_err());
         assert!(serial(Named::Serial(REV_M_SERIAL), &[REV_E_DEVICE]).is_err());
         assert!(serial(Named::Serial(NOT_A_SERIAL), &both).is_err());
+    }
+
+    /// An antenna `antenna set` adds.
+    const ATTIC: &str = "attic";
+    /// A comment `antenna set` must keep.
+    const COMMENT: &str = "# kept by antenna set";
+    /// A cable delay other than [`EXAMPLE`]'s.
+    const NEW_CABLE_NS: u32 = 75;
+    /// Past `@@As`'s 90 degrees (p. 94).
+    const NOT_A_LATITUDE: f64 = 91.0;
+
+    #[test]
+    fn antenna_set_moves_or_adds_one_and_keeps_the_rest() {
+        let dir = std::env::temp_dir().join(format!("cnsclockii-antenna-set-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("makes a directory");
+        let path = dir.join("config.toml");
+        std::fs::write(&path, format!("{COMMENT}\n{EXAMPLE}")).expect("writes");
+        let moved = Geodetic { latitude_deg: 10.5, longitude_deg: 20.0, ellipsoid_height_m: 30.0 };
+        assert!(matches!(set_antenna(&path, ROOF, moved, None).expect("edits"), Edited::Moved { .. }));
+        let attic = Geodetic { latitude_deg: 1.0, longitude_deg: 2.0, ellipsoid_height_m: 3.0 };
+        assert_eq!(set_antenna(&path, ATTIC, attic, Some(NEW_CABLE_NS)).expect("edits"), Edited::Added);
+        let text = std::fs::read_to_string(&path).expect("reads");
+        assert!(text.starts_with(COMMENT));
+        let config: Config = toml::from_str(&text).expect("parses");
+        assert_eq!(config.antennas.len(), 3);
+        let roof = config.antenna(ROOF).expect("there");
+        assert_eq!(roof.geodetic(), moved);
+        assert_eq!(roof.cable_delay_ns, Some(ANTENNA_NS));
+        assert_eq!(config.antenna(ATTIC).expect("added").cable_delay_ns, Some(NEW_CABLE_NS));
+        let far = Geodetic { latitude_deg: NOT_A_LATITUDE, ..moved };
+        assert!(set_antenna(&path, ROOF, far, None).is_err());
+        assert_eq!(std::fs::read_to_string(&path).expect("reads"), text);
+        std::fs::remove_dir_all(dir).expect("cleans up");
     }
 
     #[test]

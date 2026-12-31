@@ -63,7 +63,8 @@ cable_delay_ns = 60             # @@Az; optional, left out it is not removed
 
 For `check`, `set` and `dump`, a clock's antenna is `--antenna`'s, else
 its `[[clock]]`'s `antenna`.  With none, its position is left alone and
-no antenna cable is removed.
+no antenna cable is removed.  `antenna set` writes an `[[antenna]]`;
+`set` then holds each clock cabled to it there.
 
 `@@Az` is the sum of the clock's internal receiver delay (antenna input
 to either 1PPS connector), the measurement cable delay from the 1PPS
@@ -128,6 +129,7 @@ had changes (`build.rs`).
 | `status` | fix, satellites, antenna, Time RAIM, clock and time from one `@@Ha` and `@@Hn`; the receiver's time against the host's, both as UTC |
 | `watch [--seconds N]` | a line a second; flags the hold lost or regained, a Time RAIM alarm, an antenna fault |
 | `id` | `@@Cj` |
+| `antenna set NAME --latitude D --longitude D --height M [--cable-delay-ns N]` | writes that `[[antenna]]` into the config, a new one if none has the name; keeps the rest of the file and its comments; refuses a config it would make invalid; says how far the antenna moved; touches no receiver |
 
 Exit status: 0 as wanted, 1 a difference or fault, 2 an error.
 
