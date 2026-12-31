@@ -69,7 +69,7 @@ enum Command {
     Watch {
         /// Stop after this many seconds.
         #[arg(long)]
-        count: Option<u64>,
+        seconds: Option<u64>,
     },
     /// The receiver's identity (`@@Cj`).
     Id,
@@ -168,7 +168,7 @@ fn run(cli: Cli) -> Result<bool> {
             Ok(true)
         }
         Command::Status => commands::status(&mut receiver),
-        Command::Watch { count } => commands::watch(&mut receiver, count),
+        Command::Watch { seconds } => commands::watch(&mut receiver, seconds),
         Command::Id => {
             println!("{}", receiver.identity()?);
             Ok(true)
