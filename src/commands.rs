@@ -5,7 +5,10 @@ use std::fmt::Write as _;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
+use gps_types::codec::Coded;
+use gps_types::units::{Hours, Minutes};
 use gps_types::values::{DateTime, TimeBase};
+use motorola_oncore::m12::DecodeError;
 use motorola_oncore::m12::constellation::ConstellationMode;
 use motorola_oncore::m12::setting::{
     AtmosphericCorrectionSelect, CableDelay, CombinedTime, HoldPosition, MaskAngle, PositionControl,
@@ -13,7 +16,6 @@ use motorola_oncore::m12::setting::{
 };
 use motorola_oncore::m12::status::{AntennaSense, GmtSign, PositionStatus, ReceiverStatus};
 use motorola_oncore::m12::time_raim::TimeRaimStatus;
-use motorola_oncore::m12::{Coded, DecodeError};
 use motorola_oncore::values::RaimSolution;
 
 use crate::config::{CableDelays, InternalDelay, Settings, SettingsTable, Wanted};
@@ -174,7 +176,8 @@ fn host_time() -> Result<CombinedTime> {
         minute: byte(now.minute())?,
         second: byte(now.second())?,
     };
-    CombinedTime::new(date_time, GmtSign::Positive, 0, 0).context("the host's time is outside @@Gb's range")
+    CombinedTime::new(date_time, GmtSign::Positive, Hours(0), Minutes(0))
+        .context("the host's time is outside @@Gb's range")
 }
 
 /// `set --reset`: `@@Cf`, then `@@Gb` with the host's UTC, which the
