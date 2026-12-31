@@ -343,36 +343,6 @@ pub(crate) fn dump<P: Port>(
     })
 }
 
-/// `position show`: the mode, and distances between `@@As`, the held
-/// position and the antenna's.
-pub(crate) fn position_show<P: Port>(receiver: &mut Receiver<P>, sited: Option<Sited<'_>>) -> Result<()> {
-    let status = receiver.status()?;
-    print_hold(&status);
-    let hold = Position::from(receiver.query::<HoldPosition>()?);
-    let held = Position::from(status.unfiltered);
-    print_offset("held position from @@As", held, hold);
-    if let Some(Sited { antenna, position }) = sited {
-        print_offset(&format!("@@As from antenna {antenna}"), hold, position);
-        print_offset(&format!("held position from antenna {antenna}"), held, position);
-    }
-    Ok(())
-}
-
-/// `position set`: hold off, `@@As`, hold on, wait for the hold, save.
-pub(crate) fn position_set<P: Port>(
-    receiver: &mut Receiver<P>,
-    position: Position,
-    send: bool,
-) -> Result<bool> {
-    if !send {
-        println!("would send {HOLD_SEQUENCE}, then @@Sm 1");
-        println!("--yes sends them");
-        return Ok(true);
-    }
-    let held = hold_at(receiver, position)?;
-    Ok(keep(receiver)? && held)
-}
-
 /// What [`hold_at`] sends.
 const HOLD_SEQUENCE: &str =
     "@@Gd 0 (hold off; @@As is taken only then), @@As (the position, GPS height), @@Gd 1";
@@ -458,7 +428,7 @@ pub(crate) fn survey<P: Port>(receiver: &mut Receiver<P>, send: bool, wait: bool
         println!("--yes sends it");
         return Ok(true);
     }
-    // `@@Gd`'s answer is not trusted; see `position_set`.
+    // `@@Gd`'s answer is not trusted; see `hold_at`.
     receiver.set(&PositionControl::AutoSurvey)?;
     if let Waited::TimedOut(status) = await_status(receiver, ReceiverStatus::autosurvey)? {
         bail!(no_status(receiver, "auto-survey", &status));
@@ -662,7 +632,7 @@ mod tests {
 
     use super::{
         Antenna, Duration, InternalDelay, Position, Receiver, Settings, SettingsTable, Sited, Wanted, check,
-        dump, position_set, position_show, receiver_utc, save, set, status, survey, watch,
+        dump, receiver_utc, save, set, status, survey, watch,
     };
     use crate::events::Events;
     use crate::m12::tests::{GPS_LESS_UTC_S, GPS_PARAMETERS, HELD_STATUS, ha_data};
@@ -830,10 +800,9 @@ mod tests {
         let elsewhere = Position { height: Centimeters(0), ..HELD };
         assert!(!check(&mut m12(values(&w), true), &w, at(elsewhere)).expect("runs"));
         assert!(!check(&mut m12(values(&w), false), &w, at(HELD)).expect("runs"));
-        assert!(position_show(&mut m12(values(&w), true), at(HELD)).is_ok());
         let target = Position { height: Centimeters(HELD.height.0 + 1), ..HELD };
         let mut r = m12(values(&w), false);
-        assert!(position_set(&mut r, target, true).expect("runs"));
+        assert!(set(&mut r, &wanted(), at(target), true, false).expect("runs"));
         assert!(check(&mut r, &w, at(target)).expect("runs"));
     }
 
@@ -842,7 +811,7 @@ mod tests {
         let target =
             Position { latitude: MilliArcSeconds(1), longitude: MilliArcSeconds(2), height: Centimeters(3) };
         let mut r = m12(values(&wanted()), false);
-        assert!(position_set(&mut r, target, true).expect("runs"));
+        assert!(set(&mut r, &wanted(), at(target), true, false).expect("runs"));
         assert_eq!(r.port().commands, [GD_POSITION_CONTROL, AS_HOLD_POSITION, GD_POSITION_CONTROL]);
         assert!(r.port().holding);
     }
@@ -945,24 +914,9 @@ mod tests {
         assert!(not_holding.port().holding);
     }
 
-    #[test]
-    fn position_set_holds_there_and_saves() {
-        let w = wanted();
-        let target =
-            Position { latitude: MilliArcSeconds(1), longitude: MilliArcSeconds(2), height: Centimeters(3) };
-        let mut r = receiver(values(&w), false);
-        assert!(position_set(&mut r, target, true).expect("runs"));
-        assert_eq!(
-            r.port().commands,
-            [GD_POSITION_CONTROL, AS_HOLD_POSITION, GD_POSITION_CONTROL, SM_SAVE_CONFIGURATION]
-        );
-        assert_eq!(r.port().held, target);
-        assert!(r.port().holding);
-    }
-
     /// `@@As` refused: hold is sent again, at the old position, unsaved.
     #[test]
-    fn position_set_failing_leaves_it_holding() {
+    fn set_failing_at_as_leaves_it_holding() {
         let target = Position { height: Centimeters(0), ..HELD };
         let mut r = logging_receiver(
             values(&wanted()),
@@ -970,7 +924,7 @@ mod tests {
             Events::none(),
             Some((AS_HOLD_POSITION, Fault::Refuse)),
         );
-        assert!(position_set(&mut r, target, true).is_err());
+        assert!(set(&mut r, &wanted(), at(target), true, false).is_err());
         assert_eq!(r.port().commands, [GD_POSITION_CONTROL, AS_HOLD_POSITION, GD_POSITION_CONTROL]);
         assert!(r.port().holding);
         assert_eq!(r.port().held, HELD);
@@ -996,13 +950,13 @@ mod tests {
 
     /// No satellites: hold is set and saved, but not yet held.
     #[test]
-    fn position_set_with_no_satellites_sets_hold_and_says_so() {
+    fn set_with_no_satellites_sets_hold_and_says_so() {
         let w = wanted();
         let target = Position { height: Centimeters(0), ..HELD };
         let mut port = FakePort::new(values(&w), false, HELD);
         port.sky = false;
         let mut r = Receiver::new(port, Events::none()).with_timeout(SHORT);
-        assert!(!position_set(&mut r, target, true).expect("runs"));
+        assert!(!set(&mut r, &wanted(), at(target), true, false).expect("runs"));
         assert_eq!(
             r.port().commands,
             [GD_POSITION_CONTROL, AS_HOLD_POSITION, GD_POSITION_CONTROL, SM_SAVE_CONFIGURATION]
@@ -1012,9 +966,9 @@ mod tests {
     }
 
     #[test]
-    fn position_set_without_yes_sends_nothing() {
+    fn set_without_yes_sends_nothing() {
         let mut r = receiver(values(&wanted()), false);
-        assert!(position_set(&mut r, HELD, false).expect("runs"));
+        assert!(set(&mut r, &wanted(), at(HELD), false, false).expect("runs"));
         assert!(r.port().commands.is_empty());
     }
 
