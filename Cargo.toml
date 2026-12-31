@@ -16,6 +16,7 @@ serde = { version = "1.0.229", features = ["derive"] }
 serialport = { version = "4.10.1", default-features = false }
 thiserror = "2.0.21"
 toml = "1.2.3"
+toml_edit = "0.25.22"
 
 # `make deb` (RELEASING.md).  The third_party documents are not shipped:
 # no license to them is granted (third_party/NOTICE).
