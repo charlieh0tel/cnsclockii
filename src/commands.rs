@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use gps_types::codec::Coded;
-use gps_types::units::{Hours, Minutes};
+use gps_types::units::{Hours, Minutes, Nanoseconds};
 use gps_types::values::{DateTime, TimeBase};
 use motorola_oncore::m12::DecodeError;
 use motorola_oncore::m12::constellation::ConstellationMode;
@@ -18,7 +18,7 @@ use motorola_oncore::m12::status::{AntennaSense, GmtSign, PositionStatus, Receiv
 use motorola_oncore::m12::time_raim::TimeRaimStatus;
 use motorola_oncore::values::RaimSolution;
 
-use crate::config::{CableDelays, InternalDelay, Settings, SettingsTable, Wanted};
+use crate::config::{Antenna, CableDelays, InternalDelay, Settings, SettingsTable, Wanted};
 use crate::geo::offset_m;
 use crate::m12::{
     Described, Position, Show, UNDEFINED, frame, holding, oscillator_offset_in_range, satellites,
@@ -275,15 +275,19 @@ pub(crate) fn save<P: Port>(receiver: &mut Receiver<P>) -> Result<bool> {
 }
 
 /// `dump`: the receiver's settings as the config's, `@@Az` split as
-/// `like` splits it.
+/// `like` and `antenna` split it; what is left for the antenna cable, a
+/// comment, since it is the antenna's.
 pub(crate) fn dump<P: Port>(
     receiver: &mut Receiver<P>,
     internal: InternalDelay,
     like: &Settings,
+    antenna: Option<&Antenna>,
 ) -> Result<String> {
+    let removed = antenna.and_then(Antenna::cable_delay).is_some();
+    let measurement = Nanoseconds(like.measurement_cable_delay_ns);
     let wanted = Wanted {
         pulse_offset: receiver.query::<PulseOffset>()?,
-        cable_delays: CableDelays::split(receiver.query::<CableDelay>()?, internal, like)?,
+        cable_delays: CableDelays::split(receiver.query::<CableDelay>()?, internal, measurement, removed)?,
         time_mode: receiver.query::<TimeMode>()?,
         mask_angle: receiver.query::<MaskAngle>()?,
         atmospheric_correction: receiver.query::<AtmosphericCorrectionSelect>()?,
@@ -295,7 +299,11 @@ pub(crate) fn dump<P: Port>(
             Kind::Other => None,
         },
     };
-    Ok(toml::to_string(&SettingsTable { settings: Settings::from_wanted(&wanted) })?)
+    let settings = toml::to_string(&SettingsTable { settings: Settings::from_wanted(&wanted) })?;
+    Ok(match wanted.cable_delays.antenna {
+        Some(delay) => format!("{settings}\n# [[antenna]] cable_delay_ns = {}: what @@Az leaves\n", delay.0),
+        None => settings,
+    })
 }
 
 /// `position show`: the mode, and distances between `@@As`, the held
@@ -578,11 +586,10 @@ pub(crate) fn watch<P: Port>(receiver: &mut Receiver<P>, count: Option<u64>) -> 
     Ok(ok)
 }
 
-/// The config's position, converted, or why not.
-pub(crate) fn configured_position(config: Option<&crate::config::Config>) -> Result<Option<Position>> {
-    config
-        .and_then(|c| c.position)
-        .map(|geodetic| geodetic.to_position().context("the config's position"))
+/// The antenna's position, converted, or why not.
+pub(crate) fn antenna_position(antenna: Option<&Antenna>) -> Result<Option<Position>> {
+    antenna
+        .map(|a| a.geodetic().to_position().with_context(|| format!("antenna {}'s position", a.name)))
         .transpose()
 }
 
@@ -605,7 +612,7 @@ mod tests {
     };
 
     use super::{
-        Duration, InternalDelay, Position, Receiver, Settings, SettingsTable, Wanted, check, dump,
+        Antenna, Duration, InternalDelay, Position, Receiver, Settings, SettingsTable, Wanted, check, dump,
         position_set, position_show, receiver_utc, save, set, status, survey, watch,
     };
     use crate::events::Events;
@@ -648,7 +655,6 @@ mod tests {
         let text = r#"
             pulse_offset_ns = 999999000
             measurement_cable_delay_ns = 5
-            antenna_cable_delay_ns = 60
             time_mode = "utc"
             mask_angle_deg = 5
             atmospheric_correction = "both"
@@ -660,8 +666,20 @@ mod tests {
         toml::from_str::<Settings>(text).expect("parses")
     }
 
+    /// [`antenna`]'s cable delay.
+    const ANTENNA_CABLE: Nanoseconds<u32> = Nanoseconds(60);
+
+    /// Cabled with [`ANTENNA_CABLE`]; its position is never read here.
+    fn antenna() -> Antenna {
+        toml::from_str(&format!(
+            "name = \"roof\"\nlatitude_deg = 0.0\nlongitude_deg = 0.0\nellipsoid_height_m = 0.0\ncable_delay_ns = {}",
+            ANTENNA_CABLE.0
+        ))
+        .expect("parses")
+    }
+
     fn wanted() -> Wanted {
-        settings().wanted(internal()).expect("valid")
+        settings().wanted(internal(), Some(ANTENNA_CABLE)).expect("valid")
     }
 
     fn values(w: &Wanted) -> HashMap<MessageId, Vec<u8>> {
@@ -924,9 +942,11 @@ mod tests {
     #[test]
     fn dump_round_trips_through_the_config() {
         let w = wanted();
-        let text = dump(&mut receiver(values(&w), true), internal(), &settings()).expect("runs");
+        let text =
+            dump(&mut receiver(values(&w), true), internal(), &settings(), Some(&antenna())).expect("runs");
         let table = toml::from_str::<SettingsTable>(&text).expect("parses");
-        assert_eq!(table.settings.wanted(internal()).expect("valid"), w);
+        assert_eq!(table.settings.wanted(internal(), Some(ANTENNA_CABLE)).expect("valid"), w);
+        assert!(text.contains(&format!("cable_delay_ns = {}", ANTENNA_CABLE.0)));
     }
 
     #[test]
@@ -943,7 +963,7 @@ mod tests {
         assert!(check(&mut r, &w, Some(HELD)).expect("runs"));
         assert!(set(&mut r, &w, true, false).expect("runs"));
         assert!(r.port().commands.is_empty());
-        let text = dump(&mut r, internal(), &settings()).expect("runs");
+        let text = dump(&mut r, internal(), &settings(), Some(&antenna())).expect("runs");
         assert!(!text.contains("constellations"));
     }
 

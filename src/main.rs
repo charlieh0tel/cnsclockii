@@ -1,8 +1,8 @@
 //! `cnsclockii`: the CNS Clock II's GPS receiver, a Synergy SSR-M8F+ speaking
 //! Motorola M12+ binary at 9600 8N1, on the host it is plugged into.
 //!
-//! Its settings and, if it is to be held anywhere, its position come from
-//! a private config kept outside every repository.  Every command that
+//! Its settings and its antenna's position and cable delay come from a
+//! private config kept outside every repository.  Every command that
 //! changes the receiver is shown and sent only with `--yes`, and logged.
 //! No position is ever printed or logged; only distances between two.
 
@@ -43,13 +43,16 @@ struct Cli {
     /// The config's `[[clock]]` with this serial number.
     #[arg(long, global = true, conflicts_with = "device")]
     serial: Option<u32>,
+    /// The config's `[[antenna]]` with this name, in place of the clock's.
+    #[arg(long, global = true)]
+    antenna: Option<String>,
     #[command(subcommand)]
     command: Command,
 }
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Every setting against the config, the hold and the configured position.
+    /// Every setting against the config, the hold and the antenna's position.
     Check,
     /// Show the settings that differ from the config; with --yes, set and save them.
     Set {
@@ -60,7 +63,7 @@ enum Command {
         #[arg(long)]
         reset: bool,
     },
-    /// The receiver's settings as the config's; `@@Az` split as the config splits it.
+    /// The receiver's settings as the config's; `@@Az` split as the config and antenna split it.
     Dump,
     /// Save every setting to the receiver's nonvolatile memory (`@@Sm`).
     Save(Send),
@@ -89,9 +92,9 @@ enum Command {
 
 #[derive(Debug, Subcommand)]
 enum PositionCommand {
-    /// Distances between `@@As`, the held position and the configured one.
+    /// Distances between `@@As`, the held position and the antenna's.
     Show,
-    /// Hold at a position from the command line or the config.
+    /// Hold at a position from the command line or the antenna's.
     Set {
         #[command(flatten)]
         source: PositionSource,
@@ -112,7 +115,7 @@ struct PositionSource {
     /// Meters above the WGS 84 ellipsoid.
     #[arg(long, requires_all = ["latitude", "longitude"], allow_negative_numbers = true)]
     height: Option<f64>,
-    /// The config's `[position]`.
+    /// The antenna's position: `--antenna`'s, else the clock's.
     #[arg(long)]
     from_config: bool,
 }
@@ -135,8 +138,8 @@ fn main() -> ExitCode {
     }
 }
 
-/// The config, required for `check`, `set`, `dump` and `position set --from-config`;
-/// otherwise read if there.
+/// The config, required for `check`, `set`, `dump`, `position set --from-config`,
+/// `--serial` and `--antenna`; otherwise read if there.
 fn load_config(cli: &Cli, required: bool) -> Result<Option<Config>> {
     let path = match &cli.config {
         Some(path) => path.clone(),
@@ -147,6 +150,7 @@ fn load_config(cli: &Cli, required: bool) -> Result<Option<Config>> {
 
 fn run(cli: Cli) -> Result<bool> {
     let required = cli.serial.is_some()
+        || cli.antenna.is_some()
         || matches!(
             &cli.command,
             Command::Check
@@ -182,15 +186,21 @@ fn run(cli: Cli) -> Result<bool> {
         .open()
         .with_context(|| format!("opening {}", device.display()))?;
     let mut receiver = Receiver::new(port, events);
-    let configured = commands::configured_position(config.as_ref())?;
+    // `--antenna`'s, else the clock's, if one is chosen.
+    let antenna = match &config {
+        Some(config) => config
+            .antenna_of(cli.antenna.as_deref(), clock.as_ref().and_then(|c| c.as_ref().ok().copied()))?,
+        None => None,
+    };
+    let configured = commands::antenna_position(antenna)?;
     let needed = || config.as_ref().context("this needs the config");
-    let wanted = || -> Result<config::Wanted> { needed()?.wanted(chosen()?) };
+    let wanted = || -> Result<config::Wanted> { needed()?.wanted(chosen()?, antenna) };
     match cli.command {
         Command::Check => commands::check(&mut receiver, &wanted()?, configured),
         Command::Set { send, reset } => commands::set(&mut receiver, &wanted()?, send.yes, reset),
         Command::Dump => {
             let settings = &needed()?.settings;
-            print!("{}", commands::dump(&mut receiver, chosen()?.internal_delay()?, settings)?);
+            print!("{}", commands::dump(&mut receiver, chosen()?.internal_delay()?, settings, antenna)?);
             Ok(true)
         }
         Command::Save(send) => {
@@ -207,7 +217,7 @@ fn run(cli: Cli) -> Result<bool> {
         Command::Position(PositionCommand::Set { source, send }) => {
             let position = match source {
                 PositionSource { from_config: true, .. } => {
-                    configured.context("the config has no [position]")?
+                    configured.context("no antenna: give --antenna or a [[clock]]'s antenna")?
                 }
                 PositionSource {
                     latitude: Some(latitude_deg),
