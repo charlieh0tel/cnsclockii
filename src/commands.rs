@@ -506,11 +506,11 @@ pub(crate) fn status<P: Port>(receiver: &mut Receiver<P>) -> Result<bool> {
 
 /// `watch`: a line a second, flagging the hold lost or regained, a Time
 /// RAIM alarm and an antenna fault.  Runs `count` seconds, or until stopped.
-pub(crate) fn watch<P: Port>(receiver: &mut Receiver<P>, count: Option<u64>) -> Result<bool> {
+pub(crate) fn watch<P: Port>(receiver: &mut Receiver<P>, seconds: Option<u64>) -> Result<bool> {
     let mut last_holding = None;
     let mut seen = 0;
     let mut ok = true;
-    while count.is_none_or(|n| seen < n) {
+    while seconds.is_none_or(|n| seen < n) {
         let (status, traim) = receiver.status_and_traim()?;
         let s = status.receiver_status;
         let held = holding(s);

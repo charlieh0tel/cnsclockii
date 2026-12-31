@@ -126,7 +126,7 @@ had changes (`build.rs`).
 | `set [--reset] [--yes]` | the commands for each setting that differs, or reads a value the guide does not define, and, with an antenna, unless the receiver holds at its position, `@@Gd` 0, `@@As`, `@@Gd` 1 (sent even if `@@As` fails), then a 30 s wait for the hold (with no satellite tracked, `@@Ha` shows acquiring, held or not: it says so and exits 1); `--yes` sends them, checks each answer and, if any was sent or after `--reset`, saves (`@@Sm` 1); `--reset` first sends `@@Cf` and `@@Gb`, and on an SSR-M8 streams again what it streamed |
 | `dump` | the receiver's settings as `[settings]`; needs the config to split `@@Az` |
 | `status` | fix, satellites, antenna, Time RAIM, clock and time from one `@@Ha` and `@@Hn`; the receiver's time against the host's, both as UTC |
-| `watch [--count N]` | a line a second; flags the hold lost or regained, a Time RAIM alarm, an antenna fault |
+| `watch [--seconds N]` | a line a second; flags the hold lost or regained, a Time RAIM alarm, an antenna fault |
 | `id` | `@@Cj` |
 
 Exit status: 0 as wanted, 1 a difference or fault, 2 an error.
