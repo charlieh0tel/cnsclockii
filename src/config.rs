@@ -1,6 +1,6 @@
 //! The private config: the events log, the clocks it may be run on, the
-//! settings they should have and, if it is to be held anywhere, the
-//! position.  It is kept outside every repository (default
+//! settings they should have and the antennas, each with its position and
+//! cable delay.  It is kept outside every repository (default
 //! `~/.config/bench/cnsclockii.toml`).
 
 use std::fmt;
@@ -31,8 +31,35 @@ pub(crate) struct Config {
     #[serde(rename = "clock")]
     pub(crate) clocks: Vec<Clock>,
     pub(crate) settings: Settings,
-    /// The position-hold position; left out, the receiver's is left alone.
-    pub(crate) position: Option<Geodetic>,
+    /// The antennas, `[[antenna]]` each, named by a `[[clock]]` or `--antenna`.
+    #[serde(default, rename = "antenna")]
+    pub(crate) antennas: Vec<Antenna>,
+}
+
+/// One antenna: its position and the delay of its cable to the clock.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Antenna {
+    pub(crate) name: String,
+    pub(crate) latitude_deg: f64,
+    pub(crate) longitude_deg: f64,
+    pub(crate) ellipsoid_height_m: f64,
+    /// Left out, it is not removed: the 1PPS is timed at the antenna input.
+    pub(crate) cable_delay_ns: Option<u32>,
+}
+
+impl Antenna {
+    pub(crate) fn geodetic(&self) -> Geodetic {
+        Geodetic {
+            latitude_deg: self.latitude_deg,
+            longitude_deg: self.longitude_deg,
+            ellipsoid_height_m: self.ellipsoid_height_m,
+        }
+    }
+
+    pub(crate) fn cable_delay(&self) -> Option<Nanoseconds<u32>> {
+        self.cable_delay_ns.map(Nanoseconds)
+    }
 }
 
 /// The receiver settings, in a person's units.
@@ -43,9 +70,6 @@ pub(crate) struct Settings {
     /// From the 1PPS connector to the instrument; 0 if left out.
     #[serde(default)]
     pub(crate) measurement_cable_delay_ns: u32,
-    /// Left out, it is not removed: the 1PPS is timed at the antenna input.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) antenna_cable_delay_ns: Option<u32>,
     pub(crate) time_mode: TimeModeName,
     pub(crate) mask_angle_deg: u8,
     pub(crate) atmospheric_correction: AtmosphericCorrectionName,
@@ -186,6 +210,9 @@ pub(crate) struct Clock {
     pub(crate) device: PathBuf,
     /// In place of the revision's internal delay, e.g. one measured.
     pub(crate) internal_delay_ns: Option<u32>,
+    /// The `[[antenna]]` it is cabled to; left out, its position and
+    /// antenna cable are left alone.
+    pub(crate) antenna: Option<String>,
 }
 
 /// A file holding only `[settings]`: what `dump` writes.
@@ -261,9 +288,13 @@ impl CableDelays {
 
     /// The receiver's `@@Az` split as the config splits it: what is left
     /// after the internal and measurement delays is the antenna cable's,
-    /// shown if the config removes it or if it is not 0.
-    pub(crate) fn split(total: CableDelay, internal: InternalDelay, like: &Settings) -> Result<Self> {
-        let measurement = Nanoseconds(like.measurement_cable_delay_ns);
+    /// shown if `removed` (the config removes it) or if it is not 0.
+    pub(crate) fn split(
+        total: CableDelay,
+        internal: InternalDelay,
+        measurement: Nanoseconds<u32>,
+        removed: bool,
+    ) -> Result<Self> {
         let antenna = total
             .get()
             .0
@@ -272,7 +303,7 @@ impl CableDelays {
             .with_context(|| {
                 format!("@@Az {} is less than the internal and measurement delays", total.shown())
             })?;
-        let antenna = (like.antenna_cable_delay_ns.is_some() || antenna != 0).then_some(Nanoseconds(antenna));
+        let antenna = (removed || antenna != 0).then_some(Nanoseconds(antenna));
         Self::new(internal, measurement, antenna)
     }
 
@@ -312,8 +343,22 @@ impl Clock {
 }
 
 impl Config {
-    pub(crate) fn wanted(&self, clock: &Clock) -> Result<Wanted> {
-        self.settings.wanted(clock.internal_delay()?)
+    /// The settings `clock` should have, cabled to `antenna`.
+    pub(crate) fn wanted(&self, clock: &Clock, antenna: Option<&Antenna>) -> Result<Wanted> {
+        self.settings.wanted(clock.internal_delay()?, antenna.and_then(Antenna::cable_delay))
+    }
+
+    /// The `[[antenna]]` named `name`.
+    pub(crate) fn antenna(&self, name: &str) -> Result<&Antenna> {
+        self.antennas
+            .iter()
+            .find(|a| a.name == name)
+            .with_context(|| format!("no [[antenna]] is named {name}"))
+    }
+
+    /// The antenna `--antenna` names, else the one `clock` names, if any.
+    pub(crate) fn antenna_of(&self, named: Option<&str>, clock: Option<&Clock>) -> Result<Option<&Antenna>> {
+        named.or_else(|| clock.and_then(|c| c.antenna.as_deref())).map(|name| self.antenna(name)).transpose()
     }
 
     /// The clock the command line names, else the one whose device is there.
@@ -359,17 +404,31 @@ impl Config {
 
     fn check(&self) -> Result<()> {
         anyhow::ensure!(!self.clocks.is_empty(), "no [[clock]]");
+        for (i, antenna) in self.antennas.iter().enumerate() {
+            anyhow::ensure!(
+                self.antennas[..i].iter().all(|a| a.name != antenna.name),
+                "two [[antenna]]s are named {}",
+                antenna.name
+            );
+            // Checked once here, not by each command that converts it.
+            antenna.geodetic().to_position().with_context(|| format!("antenna {}", antenna.name))?;
+        }
         for (i, clock) in self.clocks.iter().enumerate() {
             anyhow::ensure!(
                 self.clocks[..i].iter().all(|c| c.serial != clock.serial && c.device != clock.device),
                 "clock {} repeats a serial or a device",
                 clock.serial
             );
-            self.wanted(clock).with_context(|| format!("clock {}", clock.serial))?;
+            let context = || format!("clock {}", clock.serial);
+            let antenna = self.antenna_of(None, Some(clock)).with_context(context)?;
+            self.wanted(clock, antenna).with_context(context)?;
         }
-        // Checked once here, not by each command that converts it.
-        if let Some(position) = self.position {
-            position.to_position().context("[position] out of @@As's ranges")?;
+        // Each antenna with each clock, as `--antenna` may pair them.
+        for antenna in &self.antennas {
+            for clock in &self.clocks {
+                self.wanted(clock, Some(antenna))
+                    .with_context(|| format!("clock {} on antenna {}", clock.serial, antenna.name))?;
+            }
         }
         Ok(())
     }
@@ -381,7 +440,12 @@ fn same_file(a: &Path, b: &Path) -> bool {
 }
 
 impl Settings {
-    pub(crate) fn wanted(&self, internal: InternalDelay) -> Result<Wanted> {
+    /// With `antenna_cable`, the antenna's cable delay; none: not removed.
+    pub(crate) fn wanted(
+        &self,
+        internal: InternalDelay,
+        antenna_cable: Option<Nanoseconds<u32>>,
+    ) -> Result<Wanted> {
         anyhow::ensure!(
             self.traim_alarm_limit_ns.is_multiple_of(NANOSECONDS_PER_HUNDRED),
             "traim_alarm_limit_ns {} is not a multiple of 100",
@@ -404,7 +468,7 @@ impl Settings {
             cable_delays: CableDelays::new(
                 internal,
                 Nanoseconds(self.measurement_cable_delay_ns),
-                self.antenna_cable_delay_ns.map(Nanoseconds),
+                antenna_cable,
             )?,
             time_mode: self.time_mode.into(),
             mask_angle: MaskAngle::new(Degrees(self.mask_angle_deg))
@@ -421,7 +485,6 @@ impl Settings {
         Self {
             pulse_offset_ns: wanted.pulse_offset.get().0,
             measurement_cable_delay_ns: wanted.cable_delays.measurement.0,
-            antenna_cable_delay_ns: wanted.cable_delays.antenna.map(|delay| delay.0),
             time_mode: wanted.time_mode.into(),
             mask_angle_deg: wanted.mask_angle.get().0,
             atmospheric_correction: wanted.atmospheric_correction.into(),
@@ -486,6 +549,7 @@ events = "/var/tmp/cnsclockii-events.log"
 [[clock]]
 serial = 404426
 device = "/dev/serial/by-id/m"
+antenna = "roof"
 
 [[clock]]
 serial = 404056
@@ -495,7 +559,6 @@ internal_delay_ns = 40
 [settings]
 pulse_offset_ns = 999999000
 measurement_cable_delay_ns = 5
-antenna_cable_delay_ns = 60
 time_mode = "utc"
 mask_angle_deg = 5
 atmospheric_correction = "both"
@@ -503,26 +566,39 @@ pulse_control = "continuous"
 traim = "on"
 traim_alarm_limit_ns = 500
 
-[position]
+[[antenna]]
+name = "roof"
 latitude_deg = 10.0
 longitude_deg = 20.0
 ellipsoid_height_m = 30.0
+cable_delay_ns = 60
+
+[[antenna]]
+name = "mast"
+latitude_deg = 11.0
+longitude_deg = 21.0
+ellipsoid_height_m = 31.0
 "#;
+
+    /// [`EXAMPLE`]'s antennas.
+    const ROOF: &str = "roof";
+    const MAST: &str = "mast";
 
     fn first_wanted(text: &str) -> super::Wanted {
         let config: Config = toml::from_str(text).expect("parses");
-        config.wanted(&config.clocks[0]).expect("valid")
+        let clock = &config.clocks[0];
+        config.wanted(clock, config.antenna_of(None, Some(clock)).expect("named")).expect("valid")
     }
 
     fn without_antenna() -> String {
-        EXAMPLE.replace("antenna_cable_delay_ns = 60\n", "")
+        EXAMPLE.replace("\ncable_delay_ns = 60\n", "\n")
     }
 
     #[test]
     fn parses_the_example() {
         let config: Config = toml::from_str(EXAMPLE).expect("parses");
         config.check().expect("valid");
-        let wanted = config.wanted(&config.clocks[0]).expect("valid");
+        let wanted = first_wanted(EXAMPLE);
         assert_eq!(Some(wanted.pulse_offset), PulseOffset::new(Nanoseconds(PULSE_OFFSET_NS)));
         assert_eq!(
             Some(wanted.traim_alarm_limit),
@@ -531,7 +607,7 @@ ellipsoid_height_m = 30.0
         let both = AtmosphericCorrection { ionospheric: true, tropospheric: true };
         assert_eq!(wanted.atmospheric_correction, AtmosphericCorrectionSelect(both));
         assert_eq!(wanted.cable_delays.total(), cable_delay(REV_M_INTERNAL_NS + MEASUREMENT_NS + ANTENNA_NS));
-        assert!(config.position.is_some());
+        assert_eq!(config.antennas.len(), 2);
         assert_eq!(Settings::from_wanted(&wanted), config.settings);
     }
 
@@ -543,10 +619,40 @@ ellipsoid_height_m = 30.0
     }
 
     #[test]
-    fn position_may_be_left_out() {
-        let text = EXAMPLE.split("[position]").next().expect("has settings");
-        let config: Config = toml::from_str(text).expect("parses");
-        assert!(config.position.is_none());
+    fn antennas_may_be_left_out() {
+        let text =
+            EXAMPLE.split("[[antenna]]").next().expect("has settings").replace("antenna = \"roof\"\n", "");
+        let config: Config = toml::from_str(&text).expect("parses");
+        config.check().expect("valid");
+        assert!(config.antennas.is_empty());
+        assert!(config.antenna_of(None, Some(&config.clocks[0])).expect("none named").is_none());
+    }
+
+    #[test]
+    fn the_antenna_is_the_one_named_else_the_clocks() {
+        let config: Config = toml::from_str(EXAMPLE).expect("parses");
+        let [rev_m, rev_e] = [&config.clocks[0], &config.clocks[1]];
+        let name = |named: Option<&str>, clock| {
+            config.antenna_of(named, clock).expect("there").map(|antenna| antenna.name.as_str())
+        };
+        assert_eq!(name(None, Some(rev_m)), Some(ROOF));
+        assert_eq!(name(Some(MAST), Some(rev_m)), Some(MAST));
+        assert_eq!(name(None, Some(rev_e)), None);
+        assert_eq!(name(Some(ROOF), None), Some(ROOF));
+        assert!(config.antenna_of(Some("attic"), Some(rev_m)).is_err());
+        let mast = config.antenna(MAST).expect("there");
+        assert_eq!(
+            config.wanted(rev_m, Some(mast)).expect("valid").cable_delays.total(),
+            cable_delay(REV_M_INTERNAL_NS + MEASUREMENT_NS)
+        );
+    }
+
+    #[test]
+    fn antennas_must_be_named_once_and_exist() {
+        let unknown = EXAMPLE.replace("antenna = \"roof\"", "antenna = \"attic\"");
+        assert!(toml::from_str::<Config>(&unknown).expect("parses").check().is_err());
+        let twice = EXAMPLE.replace("name = \"mast\"", "name = \"roof\"");
+        assert!(toml::from_str::<Config>(&twice).expect("parses").check().is_err());
     }
 
     #[test]
@@ -555,6 +661,8 @@ ellipsoid_height_m = 30.0
             toml::from_str::<Config>(&EXAMPLE.replace("measurement_cable_delay_ns", "cable_delay_ns"))
                 .is_err()
         );
+        let old_position = format!("{EXAMPLE}\n[position]\nlatitude_deg = 0.0\n");
+        assert!(toml::from_str::<Config>(&old_position).is_err());
         let config: Config = toml::from_str(&EXAMPLE.replace("= 500", "= 550")).expect("parses");
         assert!(config.check().is_err());
     }
@@ -567,7 +675,7 @@ ellipsoid_height_m = 30.0
             ("pulse_offset_ns = 999999000", "pulse_offset_ns = 1000000000"),
             ("mask_angle_deg = 5", "mask_angle_deg = 90"),
             ("traim_alarm_limit_ns = 500", "traim_alarm_limit_ns = 200"),
-            ("antenna_cable_delay_ns = 60", "antenna_cable_delay_ns = 999999"),
+            ("cable_delay_ns = 60", "cable_delay_ns = 999999"),
         ];
         for (inside, beyond) in outside {
             let config: Config = toml::from_str(&EXAMPLE.replace(inside, beyond)).expect("parses");
@@ -602,13 +710,15 @@ ellipsoid_height_m = 30.0
     #[test]
     fn split_gives_the_rest_to_the_antenna_cable() {
         let internal = InternalDelay::new(REV_M_SERIAL, None).expect("in the table");
-        let like: Config = toml::from_str(&without_antenna()).expect("parses");
+        let measurement = Nanoseconds(MEASUREMENT_NS);
         let at_input = cable_delay(REV_M_INTERNAL_NS + MEASUREMENT_NS);
-        assert_eq!(CableDelays::split(at_input, internal, &like.settings).expect("splits").antenna, None);
+        assert_eq!(CableDelays::split(at_input, internal, measurement, false).expect("splits").antenna, None);
+        let removed = CableDelays::split(at_input, internal, measurement, true).expect("splits");
+        assert_eq!(removed.antenna, Some(Nanoseconds(0)));
         let more = cable_delay(REV_M_INTERNAL_NS + MEASUREMENT_NS + ANTENNA_NS);
-        let split = CableDelays::split(more, internal, &like.settings).expect("splits");
+        let split = CableDelays::split(more, internal, measurement, false).expect("splits");
         assert_eq!(split.antenna, Some(Nanoseconds(ANTENNA_NS)));
-        assert!(CableDelays::split(cable_delay(MEASUREMENT_NS), internal, &like.settings).is_err());
+        assert!(CableDelays::split(cable_delay(MEASUREMENT_NS), internal, measurement, false).is_err());
     }
 
     #[test]

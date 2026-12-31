@@ -29,7 +29,8 @@ every commit.  `audit.yml`: `cargo audit`, weekly and on a change to
 
 A private file outside every repository, default
 `$XDG_CONFIG_HOME/bench/cnsclockii.toml`, else `~/.config/bench/cnsclockii.toml`
-(`--config` for another).  `dump` writes its `[settings]` table.
+(`--config` for another).  `dump` writes its `[settings]` table and, as a
+comment, what `@@Az` leaves for the antenna cable.
 
 ```toml
 events = "/home/USER/.local/state/bench/cnsclockii-events.log"
@@ -38,11 +39,11 @@ events = "/home/USER/.local/state/bench/cnsclockii-events.log"
 serial = 404426                 # the clock's, not @@Cj's: its internal delay
 device = "/dev/serial/by-id/usb-CNS_Systems_CNS_Clock_II_XXXXXXXX-if00-port0"
 # internal_delay_ns = 48        # optional; in place of the table's
+antenna = "roof"                # optional; the [[antenna]] it is cabled to
 
 [settings]
 pulse_offset_ns = 999999000     # @@Ay
 measurement_cable_delay_ns = 5  # @@Az, with the others; 0 if left out
-antenna_cable_delay_ns = 60     # @@Az; optional, left out it is not removed
 time_mode = "utc"               # @@Aw: gps, utc
 mask_angle_deg = 5              # @@Ag
 atmospheric_correction = "both" # @@Aq: none, ionospheric, tropospheric, both
@@ -53,15 +54,20 @@ constellations = ["gps"]        # @@Sc, SSR-M8 only (CNS manual, p. 74); optiona
                                 # it is left alone: gps, glonass, galileo, beidou, qzss,
                                 # other-1, other-2, sbas; not none, not all eight
 
-[position]                      # optional; left out, the position is left alone
+[[antenna]]                     # optional, one per antenna
+name = "roof"
 latitude_deg = 0.0
 longitude_deg = 0.0
-ellipsoid_height_m = 0.0
+ellipsoid_height_m = 0.0        # above the WGS 84 ellipsoid, not MSL
+cable_delay_ns = 60             # @@Az; optional, left out it is not removed
 ```
+
+A clock's antenna is `--antenna`'s, else its `[[clock]]`'s `antenna`.
+With none, its position is left alone and no antenna cable is removed.
 
 `@@Az` is the sum of the clock's internal receiver delay (antenna input
 to either 1PPS connector), the measurement cable delay from the 1PPS
-connector and, if given, the antenna cable delay (CNS, R. Hambly, by
+connector and, if given, the antenna's cable delay (CNS, R. Hambly, by
 email, 2026-11-30).  Left out, the 1PPS is timed at the antenna input,
 as for instruments sharing one antenna cable through a splitter.  The
 internal delay comes from `serial` through the manual's table (p. 124;
@@ -116,11 +122,11 @@ had changes (`build.rs`).
 
 | Command | Does |
 | ------- | ---- |
-| `check` | each setting against the config, `@@Ha`'s hold (says when no satellite is tracked), and `@@As` against `[position]` if given; exit 1 on a difference |
+| `check` | each setting against the config, `@@Ha`'s hold (says when no satellite is tracked), and `@@As` against the antenna's position if there is an antenna; exit 1 on a difference |
 | `set [--reset] [--yes]` | the commands for each setting that differs, or reads a value the guide does not define; `--yes` sends them, checks each answer and, if any was sent or after `--reset`, saves (`@@Sm` 1); `--reset` first sends `@@Cf` and `@@Gb`, and on an SSR-M8 streams again what it streamed |
 | `dump` | the receiver's settings as `[settings]`; needs the config to split `@@Az` |
 | `save [--yes]` | `@@Sm` 1; exit 1 on a receiver without it |
-| `position show` | distances between `@@As`, the held position and `[position]` |
+| `position show` | distances between `@@As`, the held position and the antenna's |
 | `position set (--latitude D --longitude D --height M \| --from-config) [--yes]` | `@@Gd` 0, `@@As`, `@@Gd` 1, waits 30 s for the hold, saves; `@@Gd` 1 is sent even if `@@As` fails; with no satellite tracked, `@@Ha` shows acquiring, held or not, so it saves, says so and exits 1 |
 | `survey [--yes] [--wait]` | `@@Gd` 3, waits for `@@Ha` to show the auto-survey (10,000 fixes, about 2.8 h) ending in hold; `--wait` follows it and saves |
 | `status` | fix, satellites, antenna, Time RAIM, clock and time from one `@@Ha` and `@@Hn`; the receiver's time against the host's, both as UTC |
@@ -131,7 +137,7 @@ Exit status: 0 as wanted, 1 a difference or fault, 2 an error.
 
 Nothing that changes the receiver is sent without `--yes`; each command
 sent is appended to `events` with its UTC time and its answer, or why
-none.  The config's position is checked against `@@As`'s range when it
+none.  Each antenna's position is checked against `@@As`'s range when it
 is read.  No position is printed or logged: only distances between two.
 Height is above the WGS 84 ellipsoid (`@@As` type 0).
 
