@@ -122,6 +122,13 @@ fn count(outcomes: &[Outcome], which: Outcome) -> usize {
     outcomes.iter().filter(|&&outcome| outcome == which).count()
 }
 
+/// An antenna's name and its position, converted.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Sited<'a> {
+    pub(crate) antenna: &'a str,
+    pub(crate) position: Position,
+}
+
 fn print_offset(what: &str, a: Position, b: Position) {
     let (horizontal, vertical) = offset_m(a, b);
     println!("{what}: {horizontal:.3} m horizontally, {vertical:+.3} m vertically");
@@ -138,28 +145,35 @@ fn print_hold(status: &PositionStatus) {
     println!("@@Ha {}, {lock}: {verdict}", s.fix().shown());
 }
 
-/// `check`: every setting, the hold and, if configured, the position.
-/// True if all are as wanted.
+/// `check`: every setting, the hold and, if there is an antenna, its
+/// position.  True if all are as wanted.
 pub(crate) fn check<P: Port>(
     receiver: &mut Receiver<P>,
     wanted: &Wanted,
-    position: Option<Position>,
+    sited: Option<Sited<'_>>,
 ) -> Result<bool> {
     let differ = count(&settings(receiver, wanted, Apply::Report)?, Outcome::Differs);
     let status = receiver.status()?;
     print_hold(&status);
     let mut position_ok = true;
-    if let Some(position) = position {
-        let hold = Position::from(receiver.query::<HoldPosition>()?);
-        position_ok = hold.near(&position);
-        println!(
-            "@@As position-hold position: {}",
-            if position_ok { "as configured" } else { "DIFFERS from the config" }
-        );
-        if !position_ok {
-            print_offset("  @@As from the config", hold, position);
+    match sited {
+        Some(Sited { antenna, position }) => {
+            let hold = Position::from(receiver.query::<HoldPosition>()?);
+            position_ok = hold.near(&position);
+            println!(
+                "@@As position-hold position: {} antenna {antenna}'s",
+                if position_ok { "as" } else { "DIFFERS from" }
+            );
+            if !position_ok {
+                print_offset(&format!("  @@As from antenna {antenna}"), hold, position);
+            }
+            print_offset(
+                &format!("held position from antenna {antenna}"),
+                status.unfiltered.into(),
+                position,
+            );
         }
-        print_offset("held position from the config", status.unfiltered.into(), position);
+        None => println!("@@As position-hold position: no antenna, not checked"),
     }
     Ok(differ == 0 && holding(status.receiver_status) && position_ok)
 }
@@ -307,16 +321,16 @@ pub(crate) fn dump<P: Port>(
 }
 
 /// `position show`: the mode, and distances between `@@As`, the held
-/// position and the configured one.
-pub(crate) fn position_show<P: Port>(receiver: &mut Receiver<P>, configured: Option<Position>) -> Result<()> {
+/// position and the antenna's.
+pub(crate) fn position_show<P: Port>(receiver: &mut Receiver<P>, sited: Option<Sited<'_>>) -> Result<()> {
     let status = receiver.status()?;
     print_hold(&status);
     let hold = Position::from(receiver.query::<HoldPosition>()?);
     let held = Position::from(status.unfiltered);
     print_offset("held position from @@As", held, hold);
-    if let Some(position) = configured {
-        print_offset("@@As from the config", hold, position);
-        print_offset("held position from the config", held, position);
+    if let Some(Sited { antenna, position }) = sited {
+        print_offset(&format!("@@As from antenna {antenna}"), hold, position);
+        print_offset(&format!("held position from antenna {antenna}"), held, position);
     }
     Ok(())
 }
@@ -586,10 +600,14 @@ pub(crate) fn watch<P: Port>(receiver: &mut Receiver<P>, count: Option<u64>) -> 
     Ok(ok)
 }
 
-/// The antenna's position, converted, or why not.
-pub(crate) fn antenna_position(antenna: Option<&Antenna>) -> Result<Option<Position>> {
+/// The antenna and its position, converted, or why not.
+pub(crate) fn sited(antenna: Option<&Antenna>) -> Result<Option<Sited<'_>>> {
     antenna
-        .map(|a| a.geodetic().to_position().with_context(|| format!("antenna {}'s position", a.name)))
+        .map(|a| {
+            let position =
+                a.geodetic().to_position().with_context(|| format!("antenna {}'s position", a.name))?;
+            Ok(Sited { antenna: &a.name, position })
+        })
         .transpose()
 }
 
@@ -612,8 +630,8 @@ mod tests {
     };
 
     use super::{
-        Antenna, Duration, InternalDelay, Position, Receiver, Settings, SettingsTable, Wanted, check, dump,
-        position_set, position_show, receiver_utc, save, set, status, survey, watch,
+        Antenna, Duration, InternalDelay, Position, Receiver, Settings, SettingsTable, Sited, Wanted, check,
+        dump, position_set, position_show, receiver_utc, save, set, status, survey, watch,
     };
     use crate::events::Events;
     use crate::m12::tests::{GPS_LESS_UTC_S, GPS_PARAMETERS, HELD_STATUS, ha_data};
@@ -666,16 +684,23 @@ mod tests {
         toml::from_str::<Settings>(text).expect("parses")
     }
 
+    /// [`antenna`]'s name.
+    const ANTENNA_NAME: &str = "roof";
     /// [`antenna`]'s cable delay.
     const ANTENNA_CABLE: Nanoseconds<u32> = Nanoseconds(60);
 
     /// Cabled with [`ANTENNA_CABLE`]; its position is never read here.
     fn antenna() -> Antenna {
         toml::from_str(&format!(
-            "name = \"roof\"\nlatitude_deg = 0.0\nlongitude_deg = 0.0\nellipsoid_height_m = 0.0\ncable_delay_ns = {}",
+            "name = \"{ANTENNA_NAME}\"\nlatitude_deg = 0.0\nlongitude_deg = 0.0\nellipsoid_height_m = 0.0\ncable_delay_ns = {}",
             ANTENNA_CABLE.0
         ))
         .expect("parses")
+    }
+
+    /// At [`antenna`].
+    fn at(position: Position) -> Option<Sited<'static>> {
+        Some(Sited { antenna: ANTENNA_NAME, position })
     }
 
     fn wanted() -> Wanted {
@@ -731,7 +756,7 @@ mod tests {
         let mut r = m12(v, true);
         assert!(set(&mut r, &w, true, false).expect("runs"));
         assert_eq!(r.port().commands, [AY_PULSE_OFFSET]);
-        assert!(check(&mut r, &w, Some(HELD)).expect("runs"));
+        assert!(check(&mut r, &w, at(HELD)).expect("runs"));
         assert!(status(&mut r).expect("runs"));
         assert!(watch(&mut r, Some(2)).expect("runs"));
         assert!(!save(&mut r).expect("runs"));
@@ -770,15 +795,15 @@ mod tests {
     #[test]
     fn an_m12_holds_its_as_rounded_and_reads_it_back() {
         let w = wanted();
-        assert!(check(&mut m12(values(&w), true), &w, Some(HELD)).expect("runs"));
+        assert!(check(&mut m12(values(&w), true), &w, at(HELD)).expect("runs"));
         let elsewhere = Position { height: Centimeters(0), ..HELD };
-        assert!(!check(&mut m12(values(&w), true), &w, Some(elsewhere)).expect("runs"));
-        assert!(!check(&mut m12(values(&w), false), &w, Some(HELD)).expect("runs"));
-        assert!(position_show(&mut m12(values(&w), true), Some(HELD)).is_ok());
+        assert!(!check(&mut m12(values(&w), true), &w, at(elsewhere)).expect("runs"));
+        assert!(!check(&mut m12(values(&w), false), &w, at(HELD)).expect("runs"));
+        assert!(position_show(&mut m12(values(&w), true), at(HELD)).is_ok());
         let target = Position { height: Centimeters(HELD.height.0 + 1), ..HELD };
         let mut r = m12(values(&w), false);
         assert!(position_set(&mut r, target, true).expect("runs"));
-        assert!(check(&mut r, &w, Some(target)).expect("runs"));
+        assert!(check(&mut r, &w, at(target)).expect("runs"));
     }
 
     #[test]
@@ -794,7 +819,7 @@ mod tests {
     #[test]
     fn check_passes_when_all_match_and_holding() {
         let w = wanted();
-        assert!(check(&mut receiver(values(&w), true), &w, Some(HELD)).expect("runs"));
+        assert!(check(&mut receiver(values(&w), true), &w, at(HELD)).expect("runs"));
     }
 
     #[test]
@@ -805,7 +830,7 @@ mod tests {
         assert!(!check(&mut receiver(v, true), &w, None).expect("runs"));
         assert!(!check(&mut receiver(values(&w), false), &w, None).expect("runs"));
         let elsewhere = Position { height: Centimeters(0), ..HELD };
-        assert!(!check(&mut receiver(values(&w), true), &w, Some(elsewhere)).expect("runs"));
+        assert!(!check(&mut receiver(values(&w), true), &w, at(elsewhere)).expect("runs"));
     }
 
     #[test]
@@ -955,12 +980,12 @@ mod tests {
         let mut v = values(&w);
         v.insert(SC_SET_CONSTELLATION, other_constellations());
         let mut ssr = receiver(v.clone(), true);
-        assert!(!check(&mut ssr, &w, Some(HELD)).expect("runs"));
+        assert!(!check(&mut ssr, &w, at(HELD)).expect("runs"));
         assert!(set(&mut ssr, &w, true, false).expect("runs"));
         assert_eq!(ssr.port().commands, [SC_SET_CONSTELLATION, SM_SAVE_CONFIGURATION]);
-        assert!(check(&mut ssr, &w, Some(HELD)).expect("runs"));
+        assert!(check(&mut ssr, &w, at(HELD)).expect("runs"));
         let mut r = m12(v, true);
-        assert!(check(&mut r, &w, Some(HELD)).expect("runs"));
+        assert!(check(&mut r, &w, at(HELD)).expect("runs"));
         assert!(set(&mut r, &w, true, false).expect("runs"));
         assert!(r.port().commands.is_empty());
         let text = dump(&mut r, internal(), &settings(), Some(&antenna())).expect("runs");
