@@ -146,7 +146,7 @@ Height is above the WGS 84 ellipsoid (`@@As` type 0).
   status (mode 100; the auto-survey bit), never from `@@Gd`.
 - Its settings survive a power cycle; position hold does only once
   saved with `@@Sm` 1.
-- It holds about 0.25 m from its `@@As`.
+- It holds up to about 1 m from its `@@As`, repeatably; `set` cannot fix it.
 - `@@Ha`'s oscillator offset and temperature are outside the manual's
   ranges: not filled as the manual says; `status` marks them.
 - `@@Gc`'s query is 40 40 47 63 FF DB 0D 0A; the manual's complete
