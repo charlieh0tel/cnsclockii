@@ -1,3 +1,19 @@
+cnsclockii (0.1.7-1) unstable; urgency=low
+
+  * The config is ~/.config/cnsclockii/config.toml, no longer
+    ~/.config/bench/cnsclockii.toml: move it there.
+  * set holds each clock at its antenna's position, unless it already
+    holds there, and saves.
+  * antenna set NAME --latitude --longitude --height [--cable-delay-ns]
+    writes an [[antenna]] into the config, keeping its comments.
+  * check and the distances name the antenna.
+  * Removed: position show, position set, save and survey; set and check
+    do their work.
+  * --antenna is only on check, set and dump; --device and --serial only
+    on the commands run on a receiver; watch takes --seconds, not --count.
+
+ -- Christopher Hoover <ch@murgatroid.com>  Thu, 31 Dec 2026 16:13:34 -0800
+
 cnsclockii (0.1.6-1) unstable; urgency=low
 
   * [[antenna]]s in the config, each with a name, a position and an
