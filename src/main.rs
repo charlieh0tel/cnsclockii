@@ -37,12 +37,6 @@ struct Cli {
     /// `~/.config/cnsclockii/config.toml`).
     #[arg(long, global = true)]
     config: Option<PathBuf>,
-    /// The receiver's serial port, in place of the config's.
-    #[arg(long, global = true)]
-    device: Option<PathBuf>,
-    /// The config's `[[clock]]` with this serial number.
-    #[arg(long, global = true, conflicts_with = "device")]
-    serial: Option<u32>,
     #[command(subcommand)]
     command: Command,
 }
@@ -60,9 +54,16 @@ enum Command {
 #[derive(Debug, Subcommand)]
 enum ReceiverCommand {
     /// Every setting against the config, the hold and the antenna's position.
-    Check(Pick),
+    Check {
+        #[command(flatten)]
+        which: Which,
+        #[command(flatten)]
+        pick: Pick,
+    },
     /// Show the settings and antenna position that differ from the config; with --yes, set and save them.
     Set {
+        #[command(flatten)]
+        which: Which,
         #[command(flatten)]
         pick: Pick,
         #[command(flatten)]
@@ -73,17 +74,24 @@ enum ReceiverCommand {
         reset: bool,
     },
     /// The receiver's settings as the config's; `@@Az` split as the config and antenna split it.
-    Dump(Pick),
+    Dump {
+        #[command(flatten)]
+        which: Which,
+        #[command(flatten)]
+        pick: Pick,
+    },
     /// Fix, satellites, antenna, Time RAIM, clock and time, once.
-    Status,
+    Status(Which),
     /// A line a second; flags the hold lost, a Time RAIM alarm, an antenna fault.
     Watch {
+        #[command(flatten)]
+        which: Which,
         /// Stop after this many seconds.
         #[arg(long)]
         seconds: Option<u64>,
     },
     /// The receiver's identity (`@@Cj`).
-    Id,
+    Id(Which),
 }
 
 #[derive(Debug, Subcommand)]
@@ -107,6 +115,17 @@ enum AntennaCommand {
     },
 }
 
+/// Which clock, for the commands run on a receiver.
+#[derive(Debug, Args)]
+struct Which {
+    /// The receiver's serial port, in place of the config's.
+    #[arg(long)]
+    device: Option<PathBuf>,
+    /// The config's `[[clock]]` with this serial number.
+    #[arg(long, conflicts_with = "device")]
+    serial: Option<u32>,
+}
+
 /// Which antenna, for the commands that use one.
 #[derive(Debug, Args)]
 struct Pick {
@@ -116,11 +135,24 @@ struct Pick {
 }
 
 impl ReceiverCommand {
+    fn which(&self) -> &Which {
+        match self {
+            Self::Check { which, .. }
+            | Self::Set { which, .. }
+            | Self::Dump { which, .. }
+            | Self::Status(which)
+            | Self::Watch { which, .. }
+            | Self::Id(which) => which,
+        }
+    }
+
     /// The antenna `--antenna` names, if this command takes one.
     fn antenna(&self) -> Option<&str> {
         match self {
-            Self::Check(pick) | Self::Set { pick, .. } | Self::Dump(pick) => pick.antenna.as_deref(),
-            Self::Status | Self::Watch { .. } | Self::Id => None,
+            Self::Check { pick, .. } | Self::Set { pick, .. } | Self::Dump { pick, .. } => {
+                pick.antenna.as_deref()
+            }
+            Self::Status(_) | Self::Watch { .. } | Self::Id(_) => None,
         }
     }
 }
@@ -186,13 +218,14 @@ fn run(cli: Cli) -> Result<bool> {
 }
 
 fn on_receiver(cli: &Cli, command: &ReceiverCommand) -> Result<bool> {
-    let required = cli.serial.is_some()
+    let which = command.which();
+    let required = which.serial.is_some()
         || matches!(
             command,
-            ReceiverCommand::Check(_) | ReceiverCommand::Set { .. } | ReceiverCommand::Dump(_)
+            ReceiverCommand::Check { .. } | ReceiverCommand::Set { .. } | ReceiverCommand::Dump { .. }
         );
     let config = load_config(cli, required)?;
-    let named = match (&cli.device, cli.serial) {
+    let named = match (&which.device, which.serial) {
         (Some(device), _) => Named::Device(device),
         (None, Some(serial)) => Named::Serial(serial),
         (None, None) => Named::Neither,
@@ -205,7 +238,7 @@ fn on_receiver(cli: &Cli, command: &ReceiverCommand) -> Result<bool> {
             None => bail!("this needs the config"),
         }
     };
-    let device = match (&cli.device, &clock) {
+    let device = match (&which.device, &clock) {
         (Some(device), _) => device.clone(),
         (None, None) => bail!("no device: give --device or a config"),
         (None, Some(_)) => chosen()?.device.clone(),
@@ -227,18 +260,18 @@ fn on_receiver(cli: &Cli, command: &ReceiverCommand) -> Result<bool> {
     let needed = || config.as_ref().context("this needs the config");
     let wanted = || -> Result<config::Wanted> { needed()?.wanted(chosen()?, antenna) };
     match command {
-        ReceiverCommand::Check(_) => commands::check(&mut receiver, &wanted()?, sited),
+        ReceiverCommand::Check { .. } => commands::check(&mut receiver, &wanted()?, sited),
         ReceiverCommand::Set { send, reset, .. } => {
             commands::set(&mut receiver, &wanted()?, sited, send.yes, *reset)
         }
-        ReceiverCommand::Dump(_) => {
+        ReceiverCommand::Dump { .. } => {
             let settings = &needed()?.settings;
             print!("{}", commands::dump(&mut receiver, chosen()?.internal_delay()?, settings, antenna)?);
             Ok(true)
         }
-        ReceiverCommand::Status => commands::status(&mut receiver),
-        ReceiverCommand::Watch { seconds } => commands::watch(&mut receiver, *seconds),
-        ReceiverCommand::Id => {
+        ReceiverCommand::Status(_) => commands::status(&mut receiver),
+        ReceiverCommand::Watch { seconds, .. } => commands::watch(&mut receiver, *seconds),
+        ReceiverCommand::Id(_) => {
             println!("{}", receiver.identity()?);
             Ok(true)
         }
