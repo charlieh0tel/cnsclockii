@@ -1,11 +1,13 @@
 //! `cnsclockii`: the CNS Clock II's GPS receiver, a Synergy SSR-M8F+ speaking
 //! Motorola M12+ binary at 9600 8N1, on the host it is plugged into.
 //!
-//! Its settings and its antenna's position and cable delay come from a
-//! private config kept outside every repository.  Every command that
+//! Its settings come from a private config, its antenna's position and
+//! cable delay from a private antennas file, both kept outside every
+//! repository.  Every command that
 //! changes the receiver is shown and sent only with `--yes`, and logged.
 //! No position is ever printed or logged; only distances between two.
 
+mod antennas;
 mod commands;
 mod config;
 mod events;
@@ -18,10 +20,11 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use clap::{Args, Parser, Subcommand};
 
-use crate::config::{Clock, Config, Edited, Named};
+use crate::antennas::{Antennas, Edited};
+use crate::config::{Clock, Config, Named};
 use crate::events::Events;
 use crate::geo::{Geodetic, offset_m};
 use crate::receiver::Receiver;
@@ -45,7 +48,8 @@ struct Cli {
 enum Command {
     #[command(flatten)]
     Receiver(ReceiverCommand),
-    /// The config's antennas; touches no receiver.
+    /// The antennas file, `$XDG_CONFIG_HOME/gps/antennas.toml`, else
+    /// `~/.config/gps/antennas.toml`; touches no receiver.
     #[command(subcommand)]
     Antenna(AntennaCommand),
 }
@@ -96,7 +100,7 @@ enum ReceiverCommand {
 
 #[derive(Debug, Subcommand)]
 enum AntennaCommand {
-    /// Write an `[[antenna]]`'s position, and cable delay if given, into the config.
+    /// Write an `[[antenna]]`'s position, and cable delay if given, into the file.
     Set {
         /// The antenna's name: a new `[[antenna]]` if none has it.
         name: String,
@@ -129,7 +133,7 @@ struct Which {
 /// Which antenna, for the commands that use one.
 #[derive(Debug, Args)]
 struct Pick {
-    /// The config's `[[antenna]]` with this name, in place of the clock's.
+    /// The antennas file's `[[antenna]]` with this name, in place of the clock's.
     #[arg(long)]
     antenna: Option<String>,
 }
@@ -182,17 +186,18 @@ fn load_config(cli: &Cli, required: bool) -> Result<Option<Config>> {
         Some(path) => path.clone(),
         None => config::default_path()?,
     };
-    if required || cli.config.is_some() || path.exists() { config::load(&path).map(Some) } else { Ok(None) }
+    if required || cli.config.is_some() || path.exists() {
+        config::load(&path, Antennas::load(&antennas::default_path()?)?).map(Some)
+    } else {
+        Ok(None)
+    }
 }
 
-/// `antenna set`: the config edited; the position is shown only as how
-/// far it moved.
-fn antenna_set(cli: &Cli, name: &str, at: Geodetic, cable_delay_ns: Option<u32>) -> Result<bool> {
-    let path = match &cli.config {
-        Some(path) => path.clone(),
-        None => config::default_path()?,
-    };
-    match config::set_antenna(&path, name, at, cable_delay_ns)? {
+/// `antenna set`: the antennas file edited; the position is shown only as
+/// how far it moved.
+fn antenna_set(name: &str, at: Geodetic, cable_delay_ns: Option<u32>) -> Result<bool> {
+    let path = antennas::default_path()?;
+    match antennas::set(&path, name, at, cable_delay_ns)? {
         Edited::Added => println!("antenna {name}: added to {}", path.display()),
         Edited::Moved { from, to } => {
             let (horizontal, vertical) = offset_m(to, from);
@@ -211,7 +216,8 @@ fn run(cli: Cli) -> Result<bool> {
         Command::Antenna(AntennaCommand::Set { name, latitude, longitude, height, cable_delay_ns }) => {
             let at =
                 Geodetic { latitude_deg: *latitude, longitude_deg: *longitude, ellipsoid_height_m: *height };
-            antenna_set(&cli, name, at, *cable_delay_ns)
+            ensure!(cli.config.is_none(), "antenna set writes the antennas file, not --config's");
+            antenna_set(name, at, *cable_delay_ns)
         }
         Command::Receiver(command) => on_receiver(&cli, command),
     }
