@@ -9,8 +9,10 @@
   Keep `third_party/NOTICE` up to date.
 - The wire format (framing, message IDs, each message's encoding and
   decoding) and units come from gps-wire's `motorola-oncore` and
-  `gps-types` (github.com/charlieh0tel/gps-wire).  `src/m12.rs` keeps
+  `gps-types` (github.com/charlieh0tel/gps-wire).  `crates/cnsclockii/src/m12.rs` keeps
   only what cnsclockii makes of them: display, the withheld position, hold.
+- `crates/cnsclockii` is the tool; `crates/common` what it will share with
+  other GPS receiver tools: the antennas file, distances, the events log.
 
 ## Hardware
 

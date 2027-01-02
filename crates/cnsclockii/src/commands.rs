@@ -5,6 +5,8 @@ use std::fmt::Write as _;
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail, ensure};
+use gps_tools_common::antennas::Antenna;
+use gps_tools_common::geo::offset_m;
 use gps_types::codec::Coded;
 use gps_types::units::{Hours, Minutes, Nanoseconds};
 use gps_types::values::{DateTime, TimeBase};
@@ -18,9 +20,7 @@ use motorola_oncore::m12::status::{AntennaSense, GmtSign, PositionStatus, Receiv
 use motorola_oncore::m12::time_raim::TimeRaimStatus;
 use motorola_oncore::values::RaimSolution;
 
-use crate::antennas::Antenna;
 use crate::config::{CableDelays, InternalDelay, Settings, SettingsTable, Wanted};
-use crate::geo::offset_m;
 use crate::m12::{
     Described, Position, Show, UNDEFINED, frame, holding, oscillator_offset_in_range, satellites,
     temperature_in_range, used_for_position, used_for_time, utc_offset,
@@ -126,7 +126,7 @@ pub(crate) struct Sited<'a> {
 }
 
 fn print_offset(what: &str, a: Position, b: Position) {
-    let (horizontal, vertical) = offset_m(a, b);
+    let (horizontal, vertical) = offset_m(a.into(), b.into());
     println!("{what}: {horizontal:.3} m horizontally, {vertical:+.3} m vertically");
 }
 
@@ -553,7 +553,7 @@ pub(crate) fn sited(antenna: Option<&Antenna>) -> Result<Option<Sited<'_>>> {
     antenna
         .map(|a| {
             let position =
-                a.geodetic().to_position().with_context(|| format!("antenna {}'s position", a.name))?;
+                Position::try_from(a.geodetic()).with_context(|| format!("antenna {}'s position", a.name))?;
             Ok(Sited { antenna: &a.name, position })
         })
         .transpose()
@@ -582,9 +582,9 @@ mod tests {
         Antenna, InternalDelay, Position, Receiver, Settings, SettingsTable, Sited, Wanted, check, dump,
         receiver_utc, set, status, watch,
     };
-    use crate::events::Events;
     use crate::m12::tests::{GPS_LESS_UTC_S, GPS_PARAMETERS, HELD_STATUS, ha_data};
     use crate::receiver::fake::{FakePort, Fault};
+    use gps_tools_common::events::Events;
 
     const SHORT: Duration = Duration::from_millis(200);
     /// Rev M's first serial (manual, p. 124).

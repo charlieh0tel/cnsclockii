@@ -6,7 +6,7 @@ holds and how to install it: `README.md`, "Install".
 
 ## Versions
 
-One version, `Cargo.toml`'s, names the Debian package `cnsclockii` and
+One version, the top `Cargo.toml`'s (`[workspace.package]`), names the Debian package `cnsclockii` and
 `cnsclockii --version`, which `build.rs` stamps.
 
 - **Release.**  `x.y.z`, built from a clean tree standing exactly on

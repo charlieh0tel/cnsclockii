@@ -1,0 +1,47 @@
+[package]
+name = "cnsclockii"
+description = "Check, set and hold the CNS Clock II's GPS receiver"
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+edition.workspace = true
+publish = false
+build = "../../build.rs"
+
+[dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+gps-tools-common.workspace = true
+gps-types.workspace = true
+jiff = "1.1.0"
+motorola-oncore = "0.5.0"
+serde.workspace = true
+serialport = { version = "4.10.1", default-features = false }
+thiserror.workspace = true
+toml.workspace = true
+
+# `make deb` (RELEASING.md).  The third_party documents are not shipped:
+# no license to them is granted (third_party/NOTICE).
+[package.metadata.deb]
+maintainer = "Christopher Hoover <ch@murgatroid.com>"
+copyright = "2026, Christopher Hoover"
+extended-description = """\
+Checks, sets and holds the CNS Clock II's GPS receiver, a Synergy \
+SSR-M8F+ speaking Motorola M12+ binary at 9600 8N1, over the serial \
+port of the host it is plugged into: each setting checked against a \
+config, set and saved, the position held or surveyed, and the \
+receiver's status shown.  Nothing that changes the receiver is sent \
+without --yes."""
+section = "utils"
+priority = "optional"
+depends = "$auto"
+assets = [
+    ["target/release/cnsclockii", "usr/bin/", "755"],
+    ["../../README.md", "usr/share/doc/cnsclockii/README.md", "644"],
+    ["../../packaging/udev/60-cnsclockii.rules", "usr/lib/udev/rules.d/", "644"],
+]
+changelog = "../../packaging/debian/changelog"
+maintainer-scripts = "../../packaging/debian/"
+
+[lints]
+workspace = true

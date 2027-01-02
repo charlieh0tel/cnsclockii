@@ -29,8 +29,8 @@ deb:
 	cargo build --release
 	@v=$$($(CARGO_TARGET_DIR)/release/cnsclockii --version | awk '{print $$2}'); \
 	case "$$v" in \
-	  *~git*) cargo deb --no-build -q --deb-version "$$v" ;; \
-	  *)      cargo deb --no-build -q ;; \
+	  *~git*) cargo deb -p cnsclockii --no-build -q --deb-version "$$v" ;; \
+	  *)      cargo deb -p cnsclockii --no-build -q ;; \
 	esac
 
 # Make a release's two commits (RELEASING.md, "Cutting a release").
