@@ -1,7 +1,7 @@
-//! The private config: the events log, the clocks it may be run on, the
-//! settings they should have and the antennas, each with its position and
-//! cable delay.  It is kept outside every repository (default
-//! `~/.config/cnsclockii/config.toml`).
+//! The private config: the events log, the clocks it may be run on and the
+//! settings they should have.  It is kept outside every repository
+//! (default `~/.config/cnsclockii/config.toml`), as the antennas its
+//! clocks name are, in their own file ([`crate::antennas`]).
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -16,10 +16,8 @@ use motorola_oncore::m12::setting::{
 };
 use motorola_oncore::values::{AtmosphericCorrection, PulseMode};
 use serde::{Deserialize, Serialize};
-use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, value};
 
-use crate::geo::Geodetic;
-use crate::m12::Position;
+use crate::antennas::{Antenna, Antennas};
 use crate::m12::{NANOSECONDS_PER_HUNDRED, Show};
 use crate::revision::{Revision, by_serial};
 
@@ -33,35 +31,9 @@ pub(crate) struct Config {
     #[serde(rename = "clock")]
     pub(crate) clocks: Vec<Clock>,
     pub(crate) settings: Settings,
-    /// The antennas, `[[antenna]]` each, named by a `[[clock]]` or `--antenna`.
-    #[serde(default, rename = "antenna")]
-    pub(crate) antennas: Vec<Antenna>,
-}
-
-/// One antenna: its position and the delay of its cable to the clock.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Antenna {
-    pub(crate) name: String,
-    pub(crate) latitude_deg: f64,
-    pub(crate) longitude_deg: f64,
-    pub(crate) ellipsoid_height_m: f64,
-    /// Left out, it is not removed: the 1PPS is timed at the antenna input.
-    pub(crate) cable_delay_ns: Option<u32>,
-}
-
-impl Antenna {
-    pub(crate) fn geodetic(&self) -> Geodetic {
-        Geodetic {
-            latitude_deg: self.latitude_deg,
-            longitude_deg: self.longitude_deg,
-            ellipsoid_height_m: self.ellipsoid_height_m,
-        }
-    }
-
-    pub(crate) fn cable_delay(&self) -> Option<Nanoseconds<u32>> {
-        self.cable_delay_ns.map(Nanoseconds)
-    }
+    /// The antennas file's, not this file's.
+    #[serde(skip)]
+    pub(crate) antennas: Antennas,
 }
 
 /// The receiver settings, in a person's units.
@@ -350,17 +322,12 @@ impl Config {
         self.settings.wanted(clock.internal_delay()?, antenna.and_then(Antenna::cable_delay))
     }
 
-    /// The `[[antenna]]` named `name`.
-    pub(crate) fn antenna(&self, name: &str) -> Result<&Antenna> {
-        self.antennas
-            .iter()
-            .find(|a| a.name == name)
-            .with_context(|| format!("no [[antenna]] is named {name}"))
-    }
-
     /// The antenna `--antenna` names, else the one `clock` names, if any.
     pub(crate) fn antenna_of(&self, named: Option<&str>, clock: Option<&Clock>) -> Result<Option<&Antenna>> {
-        named.or_else(|| clock.and_then(|c| c.antenna.as_deref())).map(|name| self.antenna(name)).transpose()
+        named
+            .or_else(|| clock.and_then(|c| c.antenna.as_deref()))
+            .map(|name| self.antennas.named(name))
+            .transpose()
     }
 
     /// The clock the command line names, else the one whose device is there.
@@ -406,15 +373,6 @@ impl Config {
 
     fn check(&self) -> Result<()> {
         anyhow::ensure!(!self.clocks.is_empty(), "no [[clock]]");
-        for (i, antenna) in self.antennas.iter().enumerate() {
-            anyhow::ensure!(
-                self.antennas[..i].iter().all(|a| a.name != antenna.name),
-                "two [[antenna]]s are named {}",
-                antenna.name
-            );
-            // Checked once here, not by each command that converts it.
-            antenna.geodetic().to_position().with_context(|| format!("antenna {}", antenna.name))?;
-        }
         for (i, clock) in self.clocks.iter().enumerate() {
             anyhow::ensure!(
                 self.clocks[..i].iter().all(|c| c.serial != clock.serial && c.device != clock.device),
@@ -424,13 +382,6 @@ impl Config {
             let context = || format!("clock {}", clock.serial);
             let antenna = self.antenna_of(None, Some(clock)).with_context(context)?;
             self.wanted(clock, antenna).with_context(context)?;
-        }
-        // Each antenna with each clock, as `--antenna` may pair them.
-        for antenna in &self.antennas {
-            for clock in &self.clocks {
-                self.wanted(clock, Some(antenna))
-                    .with_context(|| format!("clock {} on antenna {}", clock.serial, antenna.name))?;
-            }
         }
         Ok(())
     }
@@ -500,68 +451,22 @@ impl Settings {
 
 /// `$XDG_CONFIG_HOME/cnsclockii/config.toml`, else `~/.config/cnsclockii/config.toml`.
 pub(crate) fn default_path() -> Result<PathBuf> {
-    let base = match std::env::var_os("XDG_CONFIG_HOME") {
+    Ok(config_home()?.join("cnsclockii").join("config.toml"))
+}
+
+/// `$XDG_CONFIG_HOME`, else `~/.config`.
+pub(crate) fn config_home() -> Result<PathBuf> {
+    Ok(match std::env::var_os("XDG_CONFIG_HOME") {
         Some(dir) if !dir.is_empty() => PathBuf::from(dir),
         _ => PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?).join(".config"),
-    };
-    Ok(base.join("cnsclockii").join("config.toml"))
-}
-
-/// What `antenna set` did to the config.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Edited {
-    Added,
-    Moved { from: Position, to: Position },
-}
-
-/// `antenna set`: `name`'s position, and its cable delay if given, written
-/// into the config at `path`, a new `[[antenna]]` if none has that name.
-/// Comments and layout are kept; the config is checked before it is
-/// written, and replaced whole.
-pub(crate) fn set_antenna(
-    path: &Path,
-    name: &str,
-    at: Geodetic,
-    cable_delay_ns: Option<u32>,
-) -> Result<Edited> {
-    let old = load(path)?;
-    let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-    let mut doc: DocumentMut = text.parse().with_context(|| format!("parsing {}", path.display()))?;
-    let antennas = doc
-        .entry("antenna")
-        .or_insert(Item::ArrayOfTables(ArrayOfTables::new()))
-        .as_array_of_tables_mut()
-        .context("antenna is not [[antenna]]")?;
-    let named = |table: &Table| table.get("name").and_then(Item::as_str) == Some(name);
-    if !antennas.iter().any(named) {
-        let mut table = Table::new();
-        table["name"] = value(name);
-        antennas.push(table);
-    }
-    let table = antennas.iter_mut().find(|table| named(table)).context("the [[antenna]] just added")?;
-    table["latitude_deg"] = value(at.latitude_deg);
-    table["longitude_deg"] = value(at.longitude_deg);
-    table["ellipsoid_height_m"] = value(at.ellipsoid_height_m);
-    if let Some(delay) = cable_delay_ns {
-        table["cable_delay_ns"] = value(i64::from(delay));
-    }
-    let edited = doc.to_string();
-    let new: Config = toml::from_str(&edited).context("the edited config")?;
-    new.check().with_context(|| format!("antenna {name}"))?;
-    let temporary = path.with_extension("toml.new");
-    std::fs::write(&temporary, edited).with_context(|| format!("writing {}", temporary.display()))?;
-    std::fs::set_permissions(&temporary, std::fs::metadata(path)?.permissions())?;
-    std::fs::rename(&temporary, path).with_context(|| format!("replacing {}", path.display()))?;
-    let to = new.antenna(name)?.geodetic().to_position()?;
-    Ok(match old.antenna(name) {
-        Ok(antenna) => Edited::Moved { from: antenna.geodetic().to_position()?, to },
-        Err(_) => Edited::Added,
     })
 }
 
-pub(crate) fn load(path: &Path) -> Result<Config> {
+/// The config at `path`, its clocks' antennas among `antennas`.
+pub(crate) fn load(path: &Path, antennas: Antennas) -> Result<Config> {
     let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     let config: Config = toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+    let config = Config { antennas, ..config };
     config.check().with_context(|| format!("checking {}", path.display()))?;
     Ok(config)
 }
@@ -577,7 +482,7 @@ mod tests {
         ConstellationName, HundredNanoseconds, InternalDelay, Named, Nanoseconds, PulseOffset, Settings,
         TimeRaimAlarm, constellation_mode, constellation_names,
     };
-    use super::{Edited, Geodetic, set_antenna};
+    use crate::antennas::Antennas;
 
     fn cable_delay(ns: u32) -> CableDelay {
         CableDelay::new(Nanoseconds(ns)).expect("in range")
@@ -620,7 +525,10 @@ atmospheric_correction = "both"
 pulse_control = "continuous"
 traim = "on"
 traim_alarm_limit_ns = 500
+"#;
 
+    /// The antennas file with [`EXAMPLE`].
+    const ANTENNAS: &str = r#"
 [[antenna]]
 name = "roof"
 latitude_deg = 10.0
@@ -635,25 +543,27 @@ longitude_deg = 21.0
 ellipsoid_height_m = 31.0
 "#;
 
-    /// [`EXAMPLE`]'s antennas.
+    /// [`ANTENNAS`]' names, and one not there.
     const ROOF: &str = "roof";
     const MAST: &str = "mast";
+    const ATTIC: &str = "attic";
 
-    fn first_wanted(text: &str) -> super::Wanted {
+    fn config(text: &str, antennas: &str) -> Config {
         let config: Config = toml::from_str(text).expect("parses");
+        Config { antennas: Antennas::parse(antennas).expect("valid"), ..config }
+    }
+
+    fn first_wanted(text: &str, antennas: &str) -> super::Wanted {
+        let config = config(text, antennas);
         let clock = &config.clocks[0];
         config.wanted(clock, config.antenna_of(None, Some(clock)).expect("named")).expect("valid")
     }
 
-    fn without_antenna() -> String {
-        EXAMPLE.replace("\ncable_delay_ns = 60\n", "\n")
-    }
-
     #[test]
     fn parses_the_example() {
-        let config: Config = toml::from_str(EXAMPLE).expect("parses");
+        let config = config(EXAMPLE, ANTENNAS);
         config.check().expect("valid");
-        let wanted = first_wanted(EXAMPLE);
+        let wanted = first_wanted(EXAMPLE, ANTENNAS);
         assert_eq!(Some(wanted.pulse_offset), PulseOffset::new(Nanoseconds(PULSE_OFFSET_NS)));
         assert_eq!(
             Some(wanted.traim_alarm_limit),
@@ -662,30 +572,19 @@ ellipsoid_height_m = 31.0
         let both = AtmosphericCorrection { ionospheric: true, tropospheric: true };
         assert_eq!(wanted.atmospheric_correction, AtmosphericCorrectionSelect(both));
         assert_eq!(wanted.cable_delays.total(), cable_delay(REV_M_INTERNAL_NS + MEASUREMENT_NS + ANTENNA_NS));
-        assert_eq!(config.antennas.len(), 2);
         assert_eq!(Settings::from_wanted(&wanted), config.settings);
     }
 
     #[test]
-    fn check_rejects_a_position_out_of_range() {
-        let far = EXAMPLE.replace("latitude_deg = 10.0", "latitude_deg = 91.0");
-        assert!(toml::from_str::<Config>(&far).expect("parses").check().is_err());
-        assert!(toml::from_str::<Config>(EXAMPLE).expect("parses").check().is_ok());
-    }
-
-    #[test]
     fn antennas_may_be_left_out() {
-        let text =
-            EXAMPLE.split("[[antenna]]").next().expect("has settings").replace("antenna = \"roof\"\n", "");
-        let config: Config = toml::from_str(&text).expect("parses");
+        let config = config(&EXAMPLE.replace("antenna = \"roof\"\n", ""), "");
         config.check().expect("valid");
-        assert!(config.antennas.is_empty());
         assert!(config.antenna_of(None, Some(&config.clocks[0])).expect("none named").is_none());
     }
 
     #[test]
     fn the_antenna_is_the_one_named_else_the_clocks() {
-        let config: Config = toml::from_str(EXAMPLE).expect("parses");
+        let config = config(EXAMPLE, ANTENNAS);
         let [rev_m, rev_e] = [&config.clocks[0], &config.clocks[1]];
         let name = |named: Option<&str>, clock| {
             config.antenna_of(named, clock).expect("there").map(|antenna| antenna.name.as_str())
@@ -695,7 +594,7 @@ ellipsoid_height_m = 31.0
         assert_eq!(name(None, Some(rev_e)), None);
         assert_eq!(name(Some(ROOF), None), Some(ROOF));
         assert!(config.antenna_of(Some(ATTIC), Some(rev_m)).is_err());
-        let mast = config.antenna(MAST).expect("there");
+        let mast = config.antennas.named(MAST).expect("there");
         assert_eq!(
             config.wanted(rev_m, Some(mast)).expect("valid").cable_delays.total(),
             cable_delay(REV_M_INTERNAL_NS + MEASUREMENT_NS)
@@ -703,11 +602,10 @@ ellipsoid_height_m = 31.0
     }
 
     #[test]
-    fn antennas_must_be_named_once_and_exist() {
-        let unknown = EXAMPLE.replace("antenna = \"roof\"", "antenna = \"attic\"");
-        assert!(toml::from_str::<Config>(&unknown).expect("parses").check().is_err());
-        let twice = EXAMPLE.replace("name = \"mast\"", "name = \"roof\"");
-        assert!(toml::from_str::<Config>(&twice).expect("parses").check().is_err());
+    fn a_clocks_antenna_must_be_in_the_antennas_file() {
+        assert!(config(EXAMPLE, "").check().is_err());
+        assert!(config(EXAMPLE, ANTENNAS).check().is_ok());
+        assert!(toml::from_str::<Config>(&format!("{EXAMPLE}{ANTENNAS}")).is_err());
     }
 
     #[test]
@@ -718,7 +616,7 @@ ellipsoid_height_m = 31.0
         );
         let old_position = format!("{EXAMPLE}\n[position]\nlatitude_deg = 0.0\n");
         assert!(toml::from_str::<Config>(&old_position).is_err());
-        let config: Config = toml::from_str(&EXAMPLE.replace("= 500", "= 550")).expect("parses");
+        let config = config(&EXAMPLE.replace("= 500", "= 550"), ANTENNAS);
         assert!(config.check().is_err());
     }
 
@@ -733,15 +631,15 @@ ellipsoid_height_m = 31.0
             ("cable_delay_ns = 60", "cable_delay_ns = 999999"),
         ];
         for (inside, beyond) in outside {
-            let config: Config = toml::from_str(&EXAMPLE.replace(inside, beyond)).expect("parses");
+            let config = config(&EXAMPLE.replace(inside, beyond), &ANTENNAS.replace(inside, beyond));
             assert!(config.check().is_err(), "{beyond}");
         }
     }
 
     #[test]
     fn the_antenna_and_measurement_cables_may_be_left_out() {
-        let text = without_antenna().replace("measurement_cable_delay_ns = 5\n", "");
-        let wanted = first_wanted(&text);
+        let text = EXAMPLE.replace("measurement_cable_delay_ns = 5\n", "");
+        let wanted = first_wanted(&text, &ANTENNAS.replace("cable_delay_ns = 60\n", ""));
         assert_eq!(wanted.cable_delays.total(), cable_delay(REV_M_INTERNAL_NS));
         assert!(wanted.cable_delays.to_string().ends_with("1PPS at the antenna input"));
     }
@@ -749,10 +647,10 @@ ellipsoid_height_m = 31.0
     #[test]
     fn the_serial_must_be_in_the_table() {
         let text = EXAMPLE.replace(&REV_M_SERIAL.to_string(), &NOT_A_SERIAL.to_string());
-        assert!(toml::from_str::<Config>(&text).expect("parses").check().is_err());
+        assert!(config(&text, ANTENNAS).check().is_err());
         assert!(toml::from_str::<Config>(&EXAMPLE.replace("serial = 404426\n", "")).is_err());
         let repeated = EXAMPLE.replace(&REV_E_SERIAL.to_string(), &REV_M_SERIAL.to_string());
-        assert!(toml::from_str::<Config>(&repeated).expect("parses").check().is_err());
+        assert!(config(&repeated, ANTENNAS).check().is_err());
     }
 
     #[test]
@@ -778,7 +676,7 @@ ellipsoid_height_m = 31.0
 
     #[test]
     fn the_clock_used_is_the_one_there_or_named() {
-        let config: Config = toml::from_str(EXAMPLE).expect("parses");
+        let config = config(EXAMPLE, ANTENNAS);
         let same = |a: &Path, b: &Path| a == b;
         let serial = |named: Named<'_>, there: &[&str]| {
             let present = |path: &Path| there.iter().any(|d| path == Path::new(d));
@@ -800,39 +698,6 @@ ellipsoid_height_m = 31.0
         assert!(serial(rev_m, &[REV_E_DEVICE]).is_err());
         assert!(serial(Named::Serial(REV_M_SERIAL), &[REV_E_DEVICE]).is_err());
         assert!(serial(Named::Serial(NOT_A_SERIAL), &both).is_err());
-    }
-
-    /// An antenna `antenna set` adds.
-    const ATTIC: &str = "attic";
-    /// A comment `antenna set` must keep.
-    const COMMENT: &str = "# kept by antenna set";
-    /// A cable delay other than [`EXAMPLE`]'s.
-    const NEW_CABLE_NS: u32 = 75;
-    /// Past `@@As`'s 90 degrees (p. 94).
-    const NOT_A_LATITUDE: f64 = 91.0;
-
-    #[test]
-    fn antenna_set_moves_or_adds_one_and_keeps_the_rest() {
-        let dir = std::env::temp_dir().join(format!("cnsclockii-antenna-set-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("makes a directory");
-        let path = dir.join("config.toml");
-        std::fs::write(&path, format!("{COMMENT}\n{EXAMPLE}")).expect("writes");
-        let moved = Geodetic { latitude_deg: 10.5, longitude_deg: 20.0, ellipsoid_height_m: 30.0 };
-        assert!(matches!(set_antenna(&path, ROOF, moved, None).expect("edits"), Edited::Moved { .. }));
-        let attic = Geodetic { latitude_deg: 1.0, longitude_deg: 2.0, ellipsoid_height_m: 3.0 };
-        assert_eq!(set_antenna(&path, ATTIC, attic, Some(NEW_CABLE_NS)).expect("edits"), Edited::Added);
-        let text = std::fs::read_to_string(&path).expect("reads");
-        assert!(text.starts_with(COMMENT));
-        let config: Config = toml::from_str(&text).expect("parses");
-        assert_eq!(config.antennas.len(), 3);
-        let roof = config.antenna(ROOF).expect("there");
-        assert_eq!(roof.geodetic(), moved);
-        assert_eq!(roof.cable_delay_ns, Some(ANTENNA_NS));
-        assert_eq!(config.antenna(ATTIC).expect("added").cable_delay_ns, Some(NEW_CABLE_NS));
-        let far = Geodetic { latitude_deg: NOT_A_LATITUDE, ..moved };
-        assert!(set_antenna(&path, ROOF, far, None).is_err());
-        assert_eq!(std::fs::read_to_string(&path).expect("reads"), text);
-        std::fs::remove_dir_all(dir).expect("cleans up");
     }
 
     #[test]

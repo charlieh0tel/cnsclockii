@@ -18,7 +18,8 @@ use motorola_oncore::m12::status::{AntennaSense, GmtSign, PositionStatus, Receiv
 use motorola_oncore::m12::time_raim::TimeRaimStatus;
 use motorola_oncore::values::RaimSolution;
 
-use crate::config::{Antenna, CableDelays, InternalDelay, Settings, SettingsTable, Wanted};
+use crate::antennas::Antenna;
+use crate::config::{CableDelays, InternalDelay, Settings, SettingsTable, Wanted};
 use crate::geo::offset_m;
 use crate::m12::{
     Described, Position, Show, UNDEFINED, frame, holding, oscillator_offset_in_range, satellites,

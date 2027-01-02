@@ -52,8 +52,14 @@ traim_alarm_limit_ns = 500      # @@Gf, a multiple of 100, 300 to 1000000
 constellations = ["gps"]        # @@Sc, SSR-M8 only (CNS manual, p. 74); optional, left out
                                 # it is left alone: gps, glonass, galileo, beidou, qzss,
                                 # other-1, other-2, sbas; not none, not all eight
+```
 
-[[antenna]]                     # optional, one per antenna
+The antennas are in a private file of their own, for other tools to read
+too: `$XDG_CONFIG_HOME/gps/antennas.toml`, else
+`~/.config/gps/antennas.toml`; none if there is no such file.
+
+```toml
+[[antenna]]                     # one per antenna
 name = "roof"
 latitude_deg = 0.0
 longitude_deg = 0.0
@@ -129,7 +135,7 @@ had changes (`build.rs`).
 | `status` | fix, satellites, antenna, Time RAIM, clock and time from one `@@Ha` and `@@Hn`; the receiver's time against the host's, both as UTC |
 | `watch [--seconds N]` | a line a second; flags the hold lost or regained, a Time RAIM alarm, an antenna fault |
 | `id` | `@@Cj` |
-| `antenna set NAME --latitude D --longitude D --height M [--cable-delay-ns N]` | writes that `[[antenna]]` into the config, a new one if none has the name; keeps the rest of the file and its comments; refuses a config it would make invalid; says how far the antenna moved; touches no receiver |
+| `antenna set NAME --latitude D --longitude D --height M [--cable-delay-ns N]` | writes that `[[antenna]]` into the antennas file, a new one if none has the name; keeps the rest of the file and its comments; refuses a file it would make invalid; says how far the antenna moved; touches no receiver |
 
 Exit status: 0 as wanted, 1 a difference or fault, 2 an error.
 
