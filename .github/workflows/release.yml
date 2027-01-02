@@ -13,14 +13,15 @@ on:
     branches: [main]
 
 jobs:
-  # The default package, cnsclockii, built and tested for amd64 and
-  # arm64; on a tag, audited, then released.  No toolchain input:
+  # The package cnsclockii, built and tested for amd64 and arm64; on a tag, audited, then released.  No toolchain input:
   # rust-build-deb reads rust-toolchain.toml.  No build-deps: serialport
   # is built without libudev.  Permissions scoped to each job.
   deb:
     uses: charlieh0tel/deb-workflows/.github/workflows/rust-build-deb.yml@v1
     permissions:
       contents: write
+    with:
+      packages: cnsclockii
 
   # The release's notes: the newest changelog entry
   # (packaging/release-notes.sh).

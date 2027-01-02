@@ -22,8 +22,8 @@ use motorola_oncore::m12::time_raim::{self, TimeRaimStatus};
 use motorola_oncore::message::{BB_VISIBLE_SATELLITES, CF_SET_TO_DEFAULTS, CJ_RECEIVER_ID};
 use thiserror::Error;
 
-use crate::events::Events;
 use crate::m12::{Described, frame, id_lines};
+use gps_tools_common::events::Events;
 
 /// How long an answer, or a streamed message, may take.
 pub(crate) const ANSWER_TIMEOUT: Duration = Duration::from_secs(3);
@@ -608,8 +608,8 @@ mod tests {
 
     use super::fake::{FakePort, identity_data};
     use super::{Kind, Receiver};
-    use crate::events::Events;
     use crate::m12::Position;
+    use gps_tools_common::events::Events;
 
     fn kind(text: &str) -> Kind {
         Kind::of(&ReceiverId::decode_data(&identity_data(text)).expect("decodes"))

@@ -1,12 +1,14 @@
 //! The private config: the events log, the clocks it may be run on and the
 //! settings they should have.  It is kept outside every repository
 //! (default `~/.config/cnsclockii/config.toml`), as the antennas its
-//! clocks name are, in their own file ([`crate::antennas`]).
+//! clocks name are, in their own file (`gps_tools_common::antennas`).
 
 use std::fmt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
+use gps_tools_common::antennas::{Antenna, Antennas};
+use gps_tools_common::paths::config_home;
 use gps_types::units::{Degrees, HundredNanoseconds, Nanoseconds};
 use gps_types::values::TimeBase;
 use motorola_oncore::m12::constellation::ConstellationMode;
@@ -17,7 +19,6 @@ use motorola_oncore::m12::setting::{
 use motorola_oncore::values::{AtmosphericCorrection, PulseMode};
 use serde::{Deserialize, Serialize};
 
-use crate::antennas::{Antenna, Antennas};
 use crate::m12::{NANOSECONDS_PER_HUNDRED, Show};
 use crate::revision::{Revision, by_serial};
 
@@ -326,7 +327,7 @@ impl Config {
     pub(crate) fn antenna_of(&self, named: Option<&str>, clock: Option<&Clock>) -> Result<Option<&Antenna>> {
         named
             .or_else(|| clock.and_then(|c| c.antenna.as_deref()))
-            .map(|name| self.antennas.named(name))
+            .map(|name| Ok(self.antennas.named(name)?))
             .transpose()
     }
 
@@ -451,15 +452,7 @@ impl Settings {
 
 /// `$XDG_CONFIG_HOME/cnsclockii/config.toml`, else `~/.config/cnsclockii/config.toml`.
 pub(crate) fn default_path() -> Result<PathBuf> {
-    Ok(config_home()?.join("cnsclockii").join("config.toml"))
-}
-
-/// `$XDG_CONFIG_HOME`, else `~/.config`.
-pub(crate) fn config_home() -> Result<PathBuf> {
-    Ok(match std::env::var_os("XDG_CONFIG_HOME") {
-        Some(dir) if !dir.is_empty() => PathBuf::from(dir),
-        _ => PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?).join(".config"),
-    })
+    Ok(config_home().context("HOME is not set")?.join("cnsclockii").join("config.toml"))
 }
 
 /// The config at `path`, its clocks' antennas among `antennas`.
@@ -478,11 +471,10 @@ mod tests {
     use motorola_oncore::m12::constellation::ConstellationMode;
 
     use super::{
-        AtmosphericCorrection, AtmosphericCorrectionSelect, CONSTELLATIONS, CableDelay, CableDelays, Config,
-        ConstellationName, HundredNanoseconds, InternalDelay, Named, Nanoseconds, PulseOffset, Settings,
-        TimeRaimAlarm, constellation_mode, constellation_names,
+        Antennas, AtmosphericCorrection, AtmosphericCorrectionSelect, CONSTELLATIONS, CableDelay,
+        CableDelays, Config, ConstellationName, HundredNanoseconds, InternalDelay, Named, Nanoseconds,
+        PulseOffset, Settings, TimeRaimAlarm, constellation_mode, constellation_names,
     };
-    use crate::antennas::Antennas;
 
     fn cable_delay(ns: u32) -> CableDelay {
         CableDelay::new(Nanoseconds(ns)).expect("in range")

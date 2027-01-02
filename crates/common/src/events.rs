@@ -7,20 +7,23 @@ use std::path::PathBuf;
 
 /// Where events go: appended to a file, or nowhere.
 #[derive(Debug)]
-pub(crate) struct Events {
+pub struct Events {
     path: Option<PathBuf>,
 }
 
 impl Events {
-    pub(crate) fn to_file(path: PathBuf) -> Self {
+    #[must_use]
+    pub fn to_file(path: PathBuf) -> Self {
         Self { path: Some(path) }
     }
 
-    pub(crate) fn none() -> Self {
+    #[must_use]
+    pub fn none() -> Self {
         Self { path: None }
     }
 
-    pub(crate) fn record(&self, line: &str) -> io::Result<()> {
+    /// Appends `line` after the time.
+    pub fn record(&self, line: &str) -> io::Result<()> {
         let Some(path) = &self.path else { return Ok(()) };
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -36,7 +39,7 @@ mod tests {
 
     #[test]
     fn appends_timestamped_lines() {
-        let dir = std::env::temp_dir().join(format!("cnsclockii-events-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("gps-tools-events-{}", std::process::id()));
         let path = dir.join("events.log");
         let events = Events::to_file(path.clone());
         events.record("first").expect("writes");

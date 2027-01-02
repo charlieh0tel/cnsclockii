@@ -7,10 +7,8 @@
 //! changes the receiver is shown and sent only with `--yes`, and logged.
 //! No position is ever printed or logged; only distances between two.
 
-mod antennas;
 mod commands;
 mod config;
-mod events;
 mod geo;
 mod m12;
 mod receiver;
@@ -22,11 +20,11 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use clap::{Args, Parser, Subcommand};
+use gps_tools_common::antennas::{self, Antennas, Edited};
+use gps_tools_common::events::Events;
+use gps_tools_common::geo::{Geodetic, offset_m};
 
-use crate::antennas::{Antennas, Edited};
 use crate::config::{Clock, Config, Named};
-use crate::events::Events;
-use crate::geo::{Geodetic, offset_m};
 use crate::receiver::Receiver;
 
 const BAUD: u32 = 9600;
